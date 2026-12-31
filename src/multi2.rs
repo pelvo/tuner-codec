@@ -65,7 +65,7 @@ use crate::descramble::DescrambleDispositionCounts;
 pub const DEFAULT_ROUND: u32 = 4;
 
 /// Size of one MPEG transport-stream packet.
-pub const TS_PACKET_LEN: usize = 188;
+pub const TS_PACKET_LEN: usize = crate::ts::TransportStreamPacket::BYTE_COUNT;
 
 /// Which 64-bit control word (scramble key half) to operate with.
 ///
@@ -481,7 +481,10 @@ impl Multi2 {
     ///
     /// Returns [`Multi2Error::UnsetScrambleKey`] when a scrambled packet with a
     /// payload is encountered before [`Self::set_scramble_key`].
-    pub fn descramble_ts_packet(&self, pkt: &mut [u8; 188]) -> Result<TsAction, Multi2Error> {
+    pub fn descramble_ts_packet(
+        &self,
+        pkt: &mut [u8; TS_PACKET_LEN],
+    ) -> Result<TsAction, Multi2Error> {
         let tei = (pkt[1] >> 7) & 0x01;
         let tsc = (pkt[3] >> 6) & 0x03;
         let afc = (pkt[3] >> 4) & 0x03;

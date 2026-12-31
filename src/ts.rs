@@ -171,11 +171,13 @@ impl std::error::Error for TransportStreamFramerError {}
 #[derive(Debug, Default)]
 pub struct TransportStreamFramer {
     buffered_bytes: Vec<u8>,
+    pos: usize,
 }
 
 impl TransportStreamFramer {
     /// Maximum buffered input size before [`Self::append`] rejects further data.
     pub const MAXIMUM_INPUT_BYTE_COUNT: usize = TransportStreamPacket::BYTE_COUNT * 1_024;
+    const COMPACT_THRESHOLD: usize = 16 * 1_024;
 
     /// Creates an empty transport-stream framer.
     #[must_use]
@@ -193,7 +195,8 @@ impl TransportStreamFramer {
         &mut self,
         bytes: &[u8],
     ) -> Result<Vec<TransportStreamPacket>, TransportStreamFramerError> {
-        let Some(combined) = self.buffered_bytes.len().checked_add(bytes.len()) else {
+        let unread = self.buffered_bytes.len() - self.pos;
+        let Some(combined) = unread.checked_add(bytes.len()) else {
             return Err(TransportStreamFramerError::InputTooLarge {
                 maximum: Self::MAXIMUM_INPUT_BYTE_COUNT,
                 actual: usize::MAX,
@@ -207,9 +210,15 @@ impl TransportStreamFramer {
             });
         }
 
+        if self.pos > 0
+            && self.buffered_bytes.len().saturating_add(bytes.len())
+                > Self::MAXIMUM_INPUT_BYTE_COUNT
+        {
+            self.compact();
+        }
         self.buffered_bytes.extend_from_slice(bytes);
-        let mut packets = Vec::new();
-        let mut consumed = 0usize;
+        let mut packets = Vec::with_capacity(combined / TransportStreamPacket::BYTE_COUNT);
+        let mut consumed = self.pos;
 
         while self.buffered_bytes.len() - consumed >= TransportStreamPacket::BYTE_COUNT {
             let Some(offset) = self.synchronized_packet_offset(consumed) else {
@@ -227,10 +236,26 @@ impl TransportStreamFramer {
             consumed = end;
         }
 
-        if consumed > 0 {
-            self.buffered_bytes.drain(..consumed);
+        self.pos = consumed;
+        if self.pos == self.buffered_bytes.len() {
+            self.buffered_bytes.clear();
+            self.pos = 0;
+        } else if self.pos >= Self::COMPACT_THRESHOLD {
+            self.compact();
         }
         Ok(packets)
+    }
+
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        if self.pos >= self.buffered_bytes.len() {
+            self.buffered_bytes.clear();
+        } else {
+            self.buffered_bytes.drain(..self.pos);
+        }
+        self.pos = 0;
     }
 
     fn synchronized_packet_offset(&self, start_offset: usize) -> Option<usize> {
@@ -390,5 +415,25 @@ mod tests {
         let packets = framer.append(&rest).unwrap();
 
         assert_eq!(packets.len(), 2);
+    }
+
+    #[test]
+    fn framer_compacts_cursor_past_threshold_without_losing_alignment() {
+        let mut framer = TransportStreamFramer::new();
+        let mut total = 0usize;
+        let mut chunk = Vec::with_capacity(TransportStreamPacket::BYTE_COUNT * 2);
+        for index in 0..120u16 {
+            let p = packet(0x0100 + (index & 0x0F), 0x01);
+            chunk.clear();
+            if index == 0 {
+                chunk.extend_from_slice(&p);
+            } else {
+                chunk.extend_from_slice(&p[2..]);
+            }
+            chunk.extend_from_slice(&[0x47, 0x00]);
+            total += framer.append(&chunk).unwrap().len();
+        }
+        assert_eq!(total, 120);
+        assert!(framer.pos < TransportStreamFramer::COMPACT_THRESHOLD);
     }
 }
