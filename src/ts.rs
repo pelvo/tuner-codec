@@ -6,34 +6,90 @@
 //! This module is platform-neutral: no OS APIs, no allocation beyond the
 //! payload/buffer vectors, so it compiles unchanged for the Linux port.
 
+use std::fmt;
+
 /// Errors raised while decoding a single 188-byte transport packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportStreamPacketError {
+    /// Input slice length was not [`TransportStreamPacket::BYTE_COUNT`].
     InvalidPacketLength(usize),
+    /// First byte was not [`TransportStreamPacket::SYNC_BYTE`] (`0x47`).
     InvalidSyncByte(u8),
+    /// `adaptation_field_control` had the reserved value `0`.
     ReservedAdaptationFieldControl,
+    /// `adaptation_field_length` extended past the end of the 188-byte packet.
     AdaptationFieldTooLarge(usize),
 }
 
+impl fmt::Display for TransportStreamPacketError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPacketLength(length) => write!(
+                formatter,
+                "invalid transport-stream packet length {length} (expected {})",
+                TransportStreamPacket::BYTE_COUNT
+            ),
+            Self::InvalidSyncByte(byte) => write!(
+                formatter,
+                "invalid transport-stream sync byte 0x{byte:02x} (expected 0x{:02x})",
+                TransportStreamPacket::SYNC_BYTE
+            ),
+            Self::ReservedAdaptationFieldControl => {
+                formatter.write_str("reserved adaptation field control value 0")
+            }
+            Self::AdaptationFieldTooLarge(length) => {
+                write!(formatter, "adaptation field length {length} exceeds packet")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TransportStreamPacketError {}
+
 /// A decoded transport-stream packet header plus its payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "fields mirror the ISO/IEC 13818-1 TS packet header flags directly"
+)]
 pub struct TransportStreamPacket {
+    /// `transport_error_indicator` bit from header byte 1.
     pub transport_error_indicator: bool,
+    /// `payload_unit_start_indicator` bit from header byte 1.
     pub payload_unit_start_indicator: bool,
+    /// `transport_priority` bit from header byte 1.
     pub transport_priority: bool,
+    /// 13-bit packet identifier (PID).
     pub packet_identifier: u16,
+    /// 2-bit `transport_scrambling_control` field.
     pub scrambling_control: u8,
+    /// 4-bit `continuity_counter` field.
     pub continuity_counter: u8,
+    /// Whether an adaptation field is present (`adaptation_field_control & 2 != 0`).
     pub has_adaptation_field: bool,
+    /// Whether a payload is present (`adaptation_field_control & 1 != 0`).
     pub has_payload: bool,
+    /// Payload bytes following the header and any adaptation field.
     pub payload: Vec<u8>,
 }
 
 impl TransportStreamPacket {
+    /// Fixed byte length of one MPEG-TS packet.
     pub const BYTE_COUNT: usize = 188;
+    /// Leading MPEG-TS sync byte (`0x47`).
     pub const SYNC_BYTE: u8 = 0x47;
 
     /// Decodes one packet. `bytes` must be exactly [`Self::BYTE_COUNT`] long.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportStreamPacketError::InvalidPacketLength`] when `bytes`
+    /// is not 188 bytes long, [`TransportStreamPacketError::InvalidSyncByte`]
+    /// when `bytes[0] != 0x47`,
+    /// [`TransportStreamPacketError::ReservedAdaptationFieldControl`] when the
+    /// adaptation field control bits are `0`, or
+    /// [`TransportStreamPacketError::AdaptationFieldTooLarge`] when the
+    /// adaptation field overflows the packet.
     pub fn parse(bytes: &[u8]) -> Result<Self, TransportStreamPacketError> {
         if bytes.len() != Self::BYTE_COUNT {
             return Err(TransportStreamPacketError::InvalidPacketLength(bytes.len()));
@@ -51,13 +107,19 @@ impl TransportStreamPacket {
 
         let mut payload_offset = 4usize;
         if has_adaptation_field {
-            let adaptation_field_length = bytes[payload_offset] as usize;
-            payload_offset += 1 + adaptation_field_length;
-            if payload_offset > bytes.len() {
+            let adaptation_field_length = usize::from(bytes[payload_offset]);
+            let next_offset = payload_offset
+                .checked_add(1)
+                .and_then(|offset| offset.checked_add(adaptation_field_length))
+                .ok_or(TransportStreamPacketError::AdaptationFieldTooLarge(
+                    adaptation_field_length,
+                ))?;
+            if next_offset > bytes.len() {
                 return Err(TransportStreamPacketError::AdaptationFieldTooLarge(
                     adaptation_field_length,
                 ));
             }
+            payload_offset = next_offset;
         }
 
         Ok(Self {
@@ -81,8 +143,27 @@ impl TransportStreamPacket {
 /// Errors raised by the framer when its bounded buffer would be exceeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportStreamFramerError {
-    InputTooLarge { maximum: usize, actual: usize },
+    /// Appending the chunk would exceed [`TransportStreamFramer::MAXIMUM_INPUT_BYTE_COUNT`].
+    InputTooLarge {
+        /// Configured buffer capacity in bytes.
+        maximum: usize,
+        /// Combined byte count that was rejected (saturating on overflow).
+        actual: usize,
+    },
 }
+
+impl fmt::Display for TransportStreamFramerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InputTooLarge { maximum, actual } => write!(
+                formatter,
+                "transport-stream framer input size {actual} exceeds maximum {maximum} bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TransportStreamFramerError {}
 
 /// Re-synchronizing framer that turns an arbitrary byte stream into packets.
 ///
@@ -93,18 +174,31 @@ pub struct TransportStreamFramer {
 }
 
 impl TransportStreamFramer {
+    /// Maximum buffered input size before [`Self::append`] rejects further data.
     pub const MAXIMUM_INPUT_BYTE_COUNT: usize = TransportStreamPacket::BYTE_COUNT * 1_024;
 
+    /// Creates an empty transport-stream framer.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Appends `bytes` and drains every complete, synchronized packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportStreamFramerError::InputTooLarge`] when buffering
+    /// `bytes` would exceed [`Self::MAXIMUM_INPUT_BYTE_COUNT`].
     pub fn append(
         &mut self,
         bytes: &[u8],
     ) -> Result<Vec<TransportStreamPacket>, TransportStreamFramerError> {
-        let combined = self.buffered_bytes.len() + bytes.len();
+        let Some(combined) = self.buffered_bytes.len().checked_add(bytes.len()) else {
+            return Err(TransportStreamFramerError::InputTooLarge {
+                maximum: Self::MAXIMUM_INPUT_BYTE_COUNT,
+                actual: usize::MAX,
+            });
+        };
         if bytes.len() > Self::MAXIMUM_INPUT_BYTE_COUNT || combined > Self::MAXIMUM_INPUT_BYTE_COUNT
         {
             return Err(TransportStreamFramerError::InputTooLarge {
@@ -127,10 +221,6 @@ impl TransportStreamFramer {
                 break;
             }
             let end = consumed + TransportStreamPacket::BYTE_COUNT;
-            // The offset is sync-aligned by construction, so a decode failure
-            // here means the packet body itself is malformed. Skip it rather
-            // than aborting the whole batch: the framer's required
-            // "drop and continue" behaviour on a damaged multiplex.
             if let Ok(packet) = TransportStreamPacket::parse(&self.buffered_bytes[consumed..end]) {
                 packets.push(packet);
             }
@@ -148,11 +238,13 @@ impl TransportStreamFramer {
         (start_offset..buffered)
             .filter(|&offset| self.buffered_bytes[offset] == TransportStreamPacket::SYNC_BYTE)
             .find(|&offset| {
-                let next = offset + TransportStreamPacket::BYTE_COUNT;
+                let next = offset.checked_add(TransportStreamPacket::BYTE_COUNT);
                 (offset == start_offset
                     && buffered - start_offset == TransportStreamPacket::BYTE_COUNT)
-                    || (next < buffered
-                        && self.buffered_bytes[next] == TransportStreamPacket::SYNC_BYTE)
+                    || next.is_some_and(|next_offset| {
+                        next_offset < buffered
+                            && self.buffered_bytes[next_offset] == TransportStreamPacket::SYNC_BYTE
+                    })
             })
     }
 
@@ -179,15 +271,12 @@ mod tests {
 
     #[test]
     fn parses_header_fields() {
-        // Arrange
         let mut bytes = packet(0x0100, 0x01);
-        bytes[1] |= 0xE0; // error + unit-start + priority
-        bytes[3] |= 0xC0 | 0x0B; // scrambling control 3, continuity 11
+        bytes[1] |= 0xE0;
+        bytes[3] |= 0xC0 | 0x0B;
 
-        // Act
         let parsed = TransportStreamPacket::parse(&bytes).unwrap();
 
-        // Assert
         assert!(parsed.transport_error_indicator);
         assert!(parsed.payload_unit_start_indicator);
         assert!(parsed.transport_priority);
@@ -201,38 +290,40 @@ mod tests {
 
     #[test]
     fn rejects_wrong_length() {
-        assert_eq!(
-            TransportStreamPacket::parse(&[0x47; 187]),
-            Err(TransportStreamPacketError::InvalidPacketLength(187))
-        );
+        let error = TransportStreamPacket::parse(&[0x47; 187]).unwrap_err();
+        assert_eq!(error, TransportStreamPacketError::InvalidPacketLength(187));
+        assert!(error.to_string().contains("187"));
     }
 
     #[test]
     fn rejects_bad_sync_byte() {
         let mut bytes = packet(0x0100, 0x01);
         bytes[0] = 0x46;
-        assert_eq!(
-            TransportStreamPacket::parse(&bytes),
-            Err(TransportStreamPacketError::InvalidSyncByte(0x46))
-        );
+        let error = TransportStreamPacket::parse(&bytes).unwrap_err();
+        assert_eq!(error, TransportStreamPacketError::InvalidSyncByte(0x46));
+        assert!(error.to_string().contains("0x46"));
     }
 
     #[test]
     fn rejects_reserved_adaptation_field_control() {
+        let error = TransportStreamPacket::parse(&packet(0x0100, 0x00)).unwrap_err();
         assert_eq!(
-            TransportStreamPacket::parse(&packet(0x0100, 0x00)),
-            Err(TransportStreamPacketError::ReservedAdaptationFieldControl)
+            error,
+            TransportStreamPacketError::ReservedAdaptationFieldControl
         );
+        assert!(error.to_string().contains("reserved"));
     }
 
     #[test]
     fn rejects_oversized_adaptation_field() {
         let mut bytes = packet(0x0100, 0x03);
-        bytes[4] = 200; // longer than the remaining packet
+        bytes[4] = 200;
+        let error = TransportStreamPacket::parse(&bytes).unwrap_err();
         assert_eq!(
-            TransportStreamPacket::parse(&bytes),
-            Err(TransportStreamPacketError::AdaptationFieldTooLarge(200))
+            error,
+            TransportStreamPacketError::AdaptationFieldTooLarge(200)
         );
+        assert!(error.to_string().contains("200"));
     }
 
     #[test]
@@ -242,21 +333,18 @@ mod tests {
         let parsed = TransportStreamPacket::parse(&bytes).unwrap();
         assert!(parsed.has_adaptation_field);
         assert!(!parsed.has_payload);
-        assert!(parsed.payload.is_empty());
+        assert_eq!(parsed.payload, Vec::<u8>::new());
     }
 
     #[test]
     fn framer_drains_whole_packets_and_keeps_remainder() {
-        // Arrange
         let mut framer = TransportStreamFramer::new();
         let mut feed = packet(0x0100, 0x01);
         feed.extend_from_slice(&packet(0x0101, 0x01));
-        feed.extend_from_slice(&[0x47, 0x00]); // partial third packet
+        feed.extend_from_slice(&[0x47, 0x00]);
 
-        // Act
         let packets = framer.append(&feed).unwrap();
 
-        // Assert
         assert_eq!(packets.len(), 2);
         assert_eq!(packets[0].packet_identifier, 0x0100);
         assert_eq!(packets[1].packet_identifier, 0x0101);
@@ -280,13 +368,15 @@ mod tests {
         let mut framer = TransportStreamFramer::new();
         let oversized = vec![0u8; TransportStreamFramer::MAXIMUM_INPUT_BYTE_COUNT + 1];
 
+        let error = framer.append(&oversized).unwrap_err();
         assert_eq!(
-            framer.append(&oversized),
-            Err(TransportStreamFramerError::InputTooLarge {
+            error,
+            TransportStreamFramerError::InputTooLarge {
                 maximum: 192_512,
                 actual: TransportStreamFramer::MAXIMUM_INPUT_BYTE_COUNT + 1,
-            })
+            }
         );
+        assert!(error.to_string().contains("192512"));
     }
 
     #[test]

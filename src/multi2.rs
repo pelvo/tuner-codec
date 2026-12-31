@@ -57,6 +57,8 @@
 
 use std::fmt;
 
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
 use crate::descramble::DescrambleDispositionCounts;
 
 /// Round count used by the ARIB STD-B25 layer (`multi2_round = 4`).
@@ -84,7 +86,8 @@ impl ScrambleKey {
     /// 2 (0x80) → even, 3 (0xC0) → odd, and the reserved value 1 (0x40) also
     /// falls through to **odd** — libaribb25 decrypts TSC=1 packets with the
     /// odd key rather than passing them through.
-    pub fn from_tsc(tsc: u8) -> Self {
+    #[must_use]
+    pub const fn from_tsc(tsc: u8) -> Self {
         if tsc == 2 {
             ScrambleKey::Even
         } else {
@@ -105,10 +108,10 @@ pub enum Multi2Error {
 }
 
 impl fmt::Display for Multi2Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Multi2Error::UnsetScrambleKey => write!(f, "scramble key is not set"),
-            Multi2Error::EmptyBuffer => write!(f, "buffer must be at least 1 byte"),
+            Multi2Error::UnsetScrambleKey => formatter.write_str("scramble key is not set"),
+            Multi2Error::EmptyBuffer => formatter.write_str("buffer must be at least 1 byte"),
         }
     }
 }
@@ -145,10 +148,11 @@ struct CoreData {
 }
 
 impl CoreData {
-    fn from_be(bytes: &[u8]) -> Self {
+    fn from_be(bytes: [u8; 8]) -> Self {
+        let (halves, _) = bytes.as_chunks::<4>();
         CoreData {
-            l: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            r: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            l: u32::from_be_bytes(halves[0]),
+            r: u32::from_be_bytes(halves[1]),
         }
     }
 
@@ -160,9 +164,12 @@ impl CoreData {
     }
 }
 
-// The π functions, ported 1:1 from `core_pi1`..`core_pi4` (wrapping u32
-// arithmetic matches C's unsigned overflow semantics; `left_rotate_uint32` ==
-// `u32::rotate_left` for the counts used here, which are never 0).
+impl Zeroize for CoreData {
+    fn zeroize(&mut self) {
+        self.l.zeroize();
+        self.r.zeroize();
+    }
+}
 
 fn pi1(src: CoreData) -> CoreData {
     CoreData {
@@ -251,31 +258,49 @@ fn core_decrypt(src: CoreData, w: &[u32; 8], round: u32) -> CoreData {
 pub struct Multi2 {
     sys: [u32; 8],
     cbc_init: CoreData,
-    scr: [CoreData; 2], // [odd, even]
-    wrk: [[u32; 8]; 2], // [odd, even]
+    scr: [CoreData; 2],
+    wrk: [[u32; 8]; 2],
     round: u32,
     scramble_key_set: bool,
 }
 
+impl fmt::Debug for Multi2 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Multi2")
+            .field("round", &self.round)
+            .field("scramble_key_set", &self.scramble_key_set)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Multi2 {
+    fn drop(&mut self) {
+        self.sys.zeroize();
+        self.cbc_init.zeroize();
+        self.scr.zeroize();
+        self.wrk.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Multi2 {}
+
 impl Multi2 {
     /// Create a cipher with the given 256-bit system key and 64-bit CBC init
     /// (both from the B-CAS card initial-settings response in the B25 layer).
+    ///
     /// Round count defaults to [`DEFAULT_ROUND`] (= 4) as in `create_multi2`.
     /// No scramble key is set yet; crypto ops return
     /// [`Multi2Error::UnsetScrambleKey`] until [`Multi2::set_scramble_key`].
+    #[must_use]
     pub fn new(system_key: &[u8; 32], init_cbc: &[u8; 8]) -> Self {
         let mut sys = [0u32; 8];
-        for (i, w) in sys.iter_mut().enumerate() {
-            *w = u32::from_be_bytes([
-                system_key[i * 4],
-                system_key[i * 4 + 1],
-                system_key[i * 4 + 2],
-                system_key[i * 4 + 3],
-            ]);
+        for (word, chunk) in sys.iter_mut().zip(system_key.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*chunk);
         }
         Multi2 {
             sys,
-            cbc_init: CoreData::from_be(init_cbc),
+            cbc_init: CoreData::from_be(*init_cbc),
             scr: [CoreData::default(); 2],
             wrk: [[0u32; 8]; 2],
             round: DEFAULT_ROUND,
@@ -285,6 +310,7 @@ impl Multi2 {
 
     /// [`Multi2::new`] + [`Multi2::set_scramble_key`] in one call — the state
     /// the B25 layer is in after a successful ECM decode.
+    #[must_use]
     pub fn with_scramble_key(
         system_key: &[u8; 32],
         init_cbc: &[u8; 8],
@@ -301,11 +327,13 @@ impl Multi2 {
     }
 
     /// Current round count (default 4).
+    #[must_use]
     pub fn round(&self) -> u32 {
         self.round
     }
 
     /// Whether an ECM-derived odd/even scramble key is installed.
+    #[must_use]
     pub fn is_ready(&self) -> bool {
         self.scramble_key_set
     }
@@ -314,8 +342,9 @@ impl Multi2 {
     /// halves into work keys. **Layout: bytes [0..8] = odd CW, [8..16] = even
     /// CW** (see module docs).
     pub fn set_scramble_key(&mut self, scramble_key: &[u8; 16]) {
-        self.scr[0] = CoreData::from_be(&scramble_key[0..8]);
-        self.scr[1] = CoreData::from_be(&scramble_key[8..16]);
+        let (halves, _) = scramble_key.as_chunks::<8>();
+        self.scr[0] = CoreData::from_be(halves[0]);
+        self.scr[1] = CoreData::from_be(halves[1]);
         self.wrk[0] = core_schedule(&self.sys, self.scr[0]);
         self.wrk[1] = core_schedule(&self.sys, self.scr[1]);
         self.scramble_key_set = true;
@@ -323,8 +352,8 @@ impl Multi2 {
 
     /// C `clear_scramble_key`: zero the scramble and work keys.
     pub fn clear_scramble_key(&mut self) {
-        self.scr = [CoreData::default(); 2];
-        self.wrk = [[0u32; 8]; 2];
+        self.scr.zeroize();
+        self.wrk.zeroize();
         self.scramble_key_set = false;
     }
 
@@ -340,31 +369,44 @@ impl Multi2 {
 
     /// Raw MULTI2 block encryption (`core_encrypt` on the selected work key,
     /// no CBC). Not exposed by the C API; provided for KATs and diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Multi2Error::UnsetScrambleKey`] when no scramble key is installed.
     pub fn encrypt_block(&self, key: ScrambleKey, block: &[u8; 8]) -> Result<[u8; 8], Multi2Error> {
         let w = self.work_key(key)?;
-        Ok(core_encrypt(CoreData::from_be(block), w, self.round).to_be())
+        Ok(core_encrypt(CoreData::from_be(*block), w, self.round).to_be())
     }
 
     /// Raw MULTI2 block decryption (`core_decrypt`, no CBC).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Multi2Error::UnsetScrambleKey`] when no scramble key is installed.
     pub fn decrypt_block(&self, key: ScrambleKey, block: &[u8; 8]) -> Result<[u8; 8], Multi2Error> {
         let w = self.work_key(key)?;
-        Ok(core_decrypt(CoreData::from_be(block), w, self.round).to_be())
+        Ok(core_decrypt(CoreData::from_be(*block), w, self.round).to_be())
     }
 
-    /// C `encrypt_multi2`: CBC encrypt `buf` in place. The IV is always the
-    /// configured `init_cbc` — it does NOT chain across calls. A trailing
-    /// partial block (< 8 bytes) is encrypted CFB-style: XOR with
-    /// `E(last_chain)` keystream bytes.
+    /// C `encrypt_multi2`: CBC encrypt `buf` in place.
+    ///
+    /// The IV is always the configured `init_cbc` — it does NOT chain across
+    /// calls. A trailing partial block (< 8 bytes) is encrypted CFB-style:
+    /// XOR with `E(last_chain)` keystream bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Multi2Error::UnsetScrambleKey`] when no scramble key is
+    /// installed, or [`Multi2Error::EmptyBuffer`] when `buf` is empty.
     pub fn encrypt_cbc(&self, key: ScrambleKey, buf: &mut [u8]) -> Result<(), Multi2Error> {
         let w = self.work_key(key)?;
         if buf.is_empty() {
             return Err(Multi2Error::EmptyBuffer);
         }
         let mut chain = self.cbc_init;
-        let full = buf.len() / 8 * 8;
-        let (body, tail) = buf.split_at_mut(full);
-        for blk in body.chunks_exact_mut(8) {
-            let mut src = CoreData::from_be(blk);
+        let (blocks, tail) = buf.as_chunks_mut::<8>();
+        for blk in blocks {
+            let mut src = CoreData::from_be(*blk);
             src.l ^= chain.l;
             src.r ^= chain.r;
             chain = core_encrypt(src, w, self.round);
@@ -379,19 +421,24 @@ impl Multi2 {
         Ok(())
     }
 
-    /// C `decrypt_multi2`: CBC decrypt `buf` in place (IV = `init_cbc`, never
-    /// chained across calls; partial tail uses the same `E(last_chain)`
-    /// keystream as encryption).
+    /// C `decrypt_multi2`: CBC decrypt `buf` in place.
+    ///
+    /// The IV is always `init_cbc` and never chains across calls; a partial
+    /// tail uses the same `E(last_chain)` keystream as encryption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Multi2Error::UnsetScrambleKey`] when no scramble key is
+    /// installed, or [`Multi2Error::EmptyBuffer`] when `buf` is empty.
     pub fn decrypt_cbc(&self, key: ScrambleKey, buf: &mut [u8]) -> Result<(), Multi2Error> {
         let w = self.work_key(key)?;
         if buf.is_empty() {
             return Err(Multi2Error::EmptyBuffer);
         }
         let mut cbc = self.cbc_init;
-        let full = buf.len() / 8 * 8;
-        let (body, tail) = buf.split_at_mut(full);
-        for blk in body.chunks_exact_mut(8) {
-            let src = CoreData::from_be(blk);
+        let (blocks, tail) = buf.as_chunks_mut::<8>();
+        for blk in blocks {
+            let src = CoreData::from_be(*blk);
             let mut dst = core_decrypt(src, w, self.round);
             dst.l ^= cbc.l;
             dst.r ^= cbc.r;
@@ -408,7 +455,7 @@ impl Multi2 {
     }
 
     /// Descramble one 188-byte MPEG-TS packet in place, following
-    /// `put_arib_std_b25` in `arib_std_b25.c` byte-for-byte:
+    /// `put_arib_std_b25` in `arib_std_b25.c` byte-for-byte.
     ///
     /// - Caller must present a sync-aligned packet (the C caller resyncs
     ///   first); byte 0 is not re-checked here.
@@ -429,6 +476,11 @@ impl Multi2 {
     /// Stream-level concerns are the caller's job: libaribb25 only descrambles
     /// PIDs bound to a program's ECM-decoded decryptor and passes everything
     /// else through with TSC bits intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Multi2Error::UnsetScrambleKey`] when a scrambled packet with a
+    /// payload is encountered before [`Self::set_scramble_key`].
     pub fn descramble_ts_packet(&self, pkt: &mut [u8; 188]) -> Result<TsAction, Multi2Error> {
         let tei = (pkt[1] >> 7) & 0x01;
         let tsc = (pkt[3] >> 6) & 0x03;
@@ -438,44 +490,40 @@ impl Multi2 {
             return Ok(TsAction::TransportError);
         }
 
-        // Payload geometry — computed before the TSC check in C, and the
-        // broken-packet skip happens even for unscrambled packets.
         let mut off = 4usize;
-        let n: usize = if afc & 0x02 != 0 {
-            off += pkt[4] as usize + 1;
-            let nn = 188i64 - off as i64;
-            if nn < 1 && (nn < 0 || afc & 0x01 != 0) {
+        if afc & 0x02 != 0 {
+            off += usize::from(pkt[4]) + 1;
+            if off > TS_PACKET_LEN || (off == TS_PACKET_LEN && afc & 0x01 != 0) {
                 return Ok(TsAction::Broken);
             }
-            nn.max(0) as usize
-        } else {
-            188 - 4
-        };
+        }
 
         if tsc == 0 {
             return Ok(TsAction::Unscrambled);
         }
         if afc & 0x01 == 0 {
-            // No payload: C just clears the TSC bits.
             pkt[3] &= 0x3f;
             return Ok(TsAction::NoPayload);
         }
 
-        // n >= 1 is guaranteed here: afc has bit 0 set, so n < 1 was Broken.
-        self.decrypt_cbc(ScrambleKey::from_tsc(tsc), &mut pkt[off..off + n])?;
+        self.decrypt_cbc(ScrambleKey::from_tsc(tsc), &mut pkt[off..])?;
         pkt[3] &= 0x3f;
         Ok(TsAction::Decrypted)
     }
 
-    /// Descrambles each packet independently. A packet that cannot be decrypted —
-    /// corrupt, unscrambled, adaptation-only — is left as the disposition says and
-    /// does **not** stop the rest of the batch. Returns the disposition histogram;
-    /// a low decrypted count is normal on a clear-heavy multiplex and is not a
+    /// Descrambles each packet independently without aborting on odd packets.
+    ///
+    /// A packet that cannot be decrypted — corrupt, unscrambled, or
+    /// adaptation-only — is left as the disposition says and does **not** stop
+    /// the rest of the batch. Returns the disposition histogram; a low
+    /// decrypted count is normal on a clear-heavy multiplex and is not a
     /// health signal.
     ///
-    /// The previous implementation failed the whole batch on any odd packet, and
-    /// its caller discarded the error, so one unusual packet silently left an
-    /// entire buffer scrambled.
+    /// # Errors
+    ///
+    /// Returns [`Multi2Error::EmptyBuffer`] when `packets` is empty, or
+    /// [`Multi2Error::UnsetScrambleKey`] when a scrambled payload packet is
+    /// reached before a scramble key is set.
     pub fn descramble_ts_packets(
         &self,
         packets: &mut [u8],
@@ -485,8 +533,8 @@ impl Multi2 {
         }
 
         let mut counts = DescrambleDispositionCounts::default();
-        for chunk in packets.chunks_exact_mut(TS_PACKET_LEN) {
-            let packet: &mut [u8; TS_PACKET_LEN] = chunk.try_into().unwrap();
+        let (chunks, _) = packets.as_chunks_mut::<TS_PACKET_LEN>();
+        for packet in chunks {
             match self.descramble_ts_packet(packet)? {
                 TsAction::Decrypted => counts.decrypted += 1,
                 TsAction::Unscrambled => counts.unscrambled += 1,
@@ -505,14 +553,14 @@ mod tests {
 
     fn oracle_input(len: usize) -> Vec<u8> {
         (0..len)
-            .map(|index| (index * 13 + (index >> 1) + 0x31) as u8)
+            .map(|index| u8::try_from((index * 13 + (index >> 1) + 0x31) & 0xff).unwrap())
             .collect()
     }
 
     fn synthetic_oracle_cipher() -> Multi2 {
-        let system_key = std::array::from_fn(|index| index as u8);
-        let cbc_init = std::array::from_fn(|index| 0xa0 + index as u8);
-        let scramble_key = std::array::from_fn(|index| 0x40 + index as u8);
+        let system_key = std::array::from_fn(|index| u8::try_from(index).unwrap());
+        let cbc_init = std::array::from_fn(|index| 0xa0 + u8::try_from(index).unwrap());
+        let scramble_key = std::array::from_fn(|index| 0x40 + u8::try_from(index).unwrap());
         Multi2::with_scramble_key(&system_key, &cbc_init, &scramble_key)
     }
 
@@ -524,21 +572,25 @@ mod tests {
             .collect()
     }
 
-    // ------------------------------------------------------------------
-    // Known-answer vectors generated by the scalar reference implementation.
-    // Setup A (schedule + block KATs): sys = 00..1f, init_cbc = a0..a7,
-    //   scramble key = 00..0f (odd CW 00..07, even CW 08..0f).
-    // Setup B (CBC + TS KATs): same sys/cbc, scramble key = 30..3f
-    //   (odd CW 30..37, even CW 38..3f), round = 4.
-    // ------------------------------------------------------------------
-
     const SCHED_ODD_SYS00_1F: [u32; 8] = [
-        0xccff3157, 0x1021f5d1, 0x40142236, 0x5035d7e7, 0x6d8b4109, 0x97d97d03, 0xee5a46a4,
-        0x79833ba7,
+        0xccff_3157,
+        0x1021_f5d1,
+        0x4014_2236,
+        0x5035_d7e7,
+        0x6d8b_4109,
+        0x97d9_7d03,
+        0xee5a_46a4,
+        0x7983_3ba7,
     ];
     const SCHED_EVEN_SYS00_1F: [u32; 8] = [
-        0xc4f7395f, 0x80027422, 0x78bab3a7, 0xf8b8c785, 0xc73ff311, 0xfca7c5a9, 0xbce781f8,
-        0x40404451,
+        0xc4f7_395f,
+        0x8002_7422,
+        0x78ba_b3a7,
+        0xf8b8_c785,
+        0xc73f_f311,
+        0xfca7_c5a9,
+        0xbce7_81f8,
+        0x4040_4451,
     ];
 
     const BLK_IN: [u8; 8] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
@@ -579,28 +631,17 @@ mod tests {
     ];
 
     fn sys_a() -> [u8; 32] {
-        let mut k = [0u8; 32];
-        for (i, b) in k.iter_mut().enumerate() {
-            *b = i as u8;
-        }
-        k
+        std::array::from_fn(|i| u8::try_from(i).unwrap())
     }
 
     fn cbc_a() -> [u8; 8] {
-        let mut k = [0u8; 8];
-        for (i, b) in k.iter_mut().enumerate() {
-            *b = 0xa0 + i as u8;
-        }
-        k
+        std::array::from_fn(|i| 0xa0 + u8::try_from(i).unwrap())
     }
 
     /// Setup A: schedule/block KAT cipher (scr = 00..0f).
     fn cipher_setup_a() -> Multi2 {
         let mut m2 = Multi2::new(&sys_a(), &cbc_a());
-        let mut scr = [0u8; 16];
-        for (i, b) in scr.iter_mut().enumerate() {
-            *b = i as u8;
-        }
+        let scr = std::array::from_fn(|i| u8::try_from(i).unwrap());
         m2.set_scramble_key(&scr);
         m2
     }
@@ -608,10 +649,7 @@ mod tests {
     /// Setup B: CBC/TS KAT cipher (scr = 30..3f, round = 4).
     fn cipher_setup_b() -> Multi2 {
         let mut m2 = Multi2::new(&sys_a(), &cbc_a());
-        let mut scr = [0u8; 16];
-        for (i, b) in scr.iter_mut().enumerate() {
-            *b = 0x30 + i as u8;
-        }
+        let scr = std::array::from_fn(|i| 0x30 + u8::try_from(i).unwrap());
         m2.set_scramble_key(&scr);
         m2
     }
@@ -619,6 +657,20 @@ mod tests {
     #[test]
     fn default_round_is_4() {
         assert_eq!(Multi2::new(&[0u8; 32], &[0u8; 8]).round(), 4);
+    }
+
+    #[test]
+    fn debug_output_redacts_key_material() {
+        let cipher = Multi2::with_scramble_key(&[0xab; 32], &[0xcd; 8], &[0xef; 16]);
+        let rendered = format!("{cipher:?}");
+
+        assert!(rendered.contains("Multi2"));
+        assert!(rendered.contains("round: 4"));
+        assert!(rendered.contains("scramble_key_set: true"));
+        assert!(!rendered.contains("2880154539"));
+        assert!(!rendered.contains("ab"));
+        assert!(!rendered.contains("cd"));
+        assert!(!rendered.contains("ef"));
     }
 
     #[test]
@@ -656,7 +708,6 @@ mod tests {
         m2.encrypt_cbc(ScrambleKey::Even, &mut buf).unwrap();
         assert_eq!(buf, CBC_ENC_EVEN_48);
 
-        // 27 bytes: exercises the CFB-style partial tail.
         let mut buf = CBC_PT27;
         m2.encrypt_cbc(ScrambleKey::Odd, &mut buf).unwrap();
         assert_eq!(buf, CBC_ENC_ODD_27);
@@ -688,9 +739,6 @@ mod tests {
 
     #[test]
     fn cbc_iv_does_not_chain_across_calls() {
-        // Every CBC call restarts from init_cbc: two separate single-block
-        // encryptions equal the first two blocks of one combined encryption
-        // ONLY for block 0; block 1 differs (IV vs chained ciphertext).
         let m2 = cipher_setup_b();
         let mut two = CBC_PT48;
         m2.encrypt_cbc(ScrambleKey::Odd, &mut two[..16]).unwrap();
@@ -706,10 +754,7 @@ mod tests {
 
     #[test]
     fn cbc_roundtrip_all_lengths() {
-        // Deterministic xorshift PRNG (no external deps): round-trip encrypt→
-        // decrypt for lengths 1..=64 (covers 0..8 byte partial tails) and
-        // rounds 1..=8, both keys.
-        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = move || {
             state ^= state << 13;
             state ^= state >> 7;
@@ -721,8 +766,8 @@ mod tests {
             m2r.set_round(round);
             for len in 1..=64usize {
                 let mut pt = vec![0u8; len];
-                for b in pt.iter_mut() {
-                    *b = next() as u8;
+                for b in &mut pt {
+                    *b = u8::try_from(next() & 0xff).unwrap();
                 }
                 for key in [ScrambleKey::Odd, ScrambleKey::Even] {
                     let mut buf = pt.clone();
@@ -857,11 +902,6 @@ mod tests {
         assert_eq!(&packets[TS_PACKET_LEN..], expected_decrypted.as_slice());
     }
 
-    // ------------------------------------------------------------------
-    // TS-packet KATs: full 188-byte packets run through the reference
-    // arib_std_b25 unlock procedure on the C side. Setup B keys, round 4.
-    // ------------------------------------------------------------------
-
     const TS_EVEN_AFC3_IN: [u8; 188] = [
         0x47, 0x00, 0x51, 0xb7, 0x07, 0x24, 0x5b, 0x92, 0xc9, 0x00, 0x37, 0x6e, 0xa5, 0xdc, 0x13,
         0x4a, 0x81, 0xb8, 0xef, 0x26, 0x5d, 0x94, 0xcb, 0x02, 0x39, 0x70, 0xa7, 0xde, 0x15, 0x4c,
@@ -985,7 +1025,6 @@ mod tests {
 
     #[test]
     fn ts_even_afc3_kat() {
-        // tsc=2 (even), adaptation field len 7 → payload at 12, n=176.
         let m2 = cipher_setup_b();
         let mut pkt = TS_EVEN_AFC3_IN;
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
@@ -995,7 +1034,6 @@ mod tests {
 
     #[test]
     fn ts_odd_afc1_kat() {
-        // tsc=3 (odd), no adaptation field → payload at 4, n=184.
         let m2 = cipher_setup_b();
         let mut pkt = TS_ODD_AFC1_IN;
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
@@ -1005,8 +1043,6 @@ mod tests {
 
     #[test]
     fn ts_even_partial_tail_kat() {
-        // tsc=2, adaptation field len 8 → payload at 13, n=175 (not a
-        // multiple of 8: exercises the CBC partial-tail keystream).
         let m2 = cipher_setup_b();
         let mut pkt = TS_EVEN_TAIL_IN;
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
@@ -1016,9 +1052,6 @@ mod tests {
 
     #[test]
     fn ts_reserved_tsc1_decrypts_with_odd_key() {
-        // tsc=1 (reserved 0x40): libaribb25 does NOT pass it through — the
-        // `type == 0x02` check falls through to the odd work key. Expected
-        // payload bytes are identical to the odd-key packet's.
         let m2 = cipher_setup_b();
         let mut pkt = TS_RSV_TSC1_IN;
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
@@ -1031,7 +1064,7 @@ mod tests {
     fn ts_unscrambled_passthrough() {
         let m2 = cipher_setup_b();
         let mut pkt = TS_ODD_AFC1_IN;
-        pkt[3] = 0x13; // tsc=0, afc=1, cc=3
+        pkt[3] = 0x13;
         let orig = pkt;
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
         assert_eq!(action, TsAction::Unscrambled);
@@ -1042,23 +1075,21 @@ mod tests {
     fn ts_no_payload_clears_tsc_only() {
         let m2 = cipher_setup_b();
         let mut pkt = TS_EVEN_AFC3_IN;
-        pkt[3] = 0xa7; // tsc=2, afc=2 (adaptation only), cc=7
-        pkt[4] = 100; // adaptation field ends at 105; no payload follows
+        pkt[3] = 0xa7;
+        pkt[4] = 100;
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
         assert_eq!(action, TsAction::NoPayload);
         let mut expect = TS_EVEN_AFC3_IN;
-        expect[3] = 0x27; // only the TSC bits cleared
+        expect[3] = 0x27;
         expect[4] = 100;
         assert_eq!(pkt, expect);
     }
 
     #[test]
     fn ts_adaptation_only_full_packet() {
-        // afc=2 with adaptation_field_length=183 → n=0: NOT broken (the C
-        // condition requires n<0 or payload-present), TSC bits cleared.
         let m2 = cipher_setup_b();
         let mut pkt = TS_EVEN_AFC3_IN;
-        pkt[3] = 0xe3; // tsc=3, afc=2, cc=3
+        pkt[3] = 0xe3;
         pkt[4] = 183;
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
         assert_eq!(action, TsAction::NoPayload);
@@ -1068,8 +1099,6 @@ mod tests {
     #[test]
     fn ts_broken_adaptation_geometry() {
         let m2 = cipher_setup_b();
-        // adaptation_field_length=200 with afc=3 → n = 188-205 < 0 → broken,
-        // packet left byte-for-byte intact (C drops it from the stream).
         let mut pkt = TS_EVEN_AFC3_IN;
         pkt[4] = 200;
         let orig = pkt;
@@ -1077,9 +1106,8 @@ mod tests {
         assert_eq!(action, TsAction::Broken);
         assert_eq!(pkt, orig);
 
-        // Broken check happens before the TSC check: even tsc=0 is Broken.
         let mut pkt = TS_EVEN_AFC3_IN;
-        pkt[3] = 0x37; // tsc=0, afc=3
+        pkt[3] = 0x37;
         pkt[4] = 200;
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
         assert_eq!(action, TsAction::Broken);
@@ -1089,7 +1117,7 @@ mod tests {
     fn ts_tei_passthrough() {
         let m2 = cipher_setup_b();
         let mut pkt = TS_ODD_AFC1_IN;
-        pkt[1] |= 0x80; // transport_error_indicator
+        pkt[1] |= 0x80;
         let orig = pkt;
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
         assert_eq!(action, TsAction::TransportError);

@@ -6,6 +6,7 @@
 //! Platform-neutral: no OS APIs, so it compiles unchanged for the Linux port.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use crate::ts::TransportStreamPacket;
 
@@ -45,12 +46,15 @@ const PTS_HALF_RANGE: u64 = 1 << 32;
 /// positive; a distance at or above `2^32` is interpreted as the corresponding
 /// negative step. This is the single wrap rule shared by timestamp unwrapping
 /// and presentation-clock projection.
+#[must_use]
 pub fn signed_pts_delta(current: u64, previous: u64) -> i64 {
     let forward = current.wrapping_sub(previous) & (PTS_MODULUS - 1);
+    let forward_signed = forward.cast_signed();
+    let modulus_signed = PTS_MODULUS.cast_signed();
     if forward >= PTS_HALF_RANGE {
-        forward as i64 - PTS_MODULUS as i64
+        forward_signed - modulus_signed
     } else {
-        forward as i64
+        forward_signed
     }
 }
 
@@ -59,6 +63,11 @@ pub fn signed_pts_delta(current: u64, previous: u64) -> i64 {
 /// This is the one place the marker-interleaved bit layout is written down.
 /// Strict packet parsing validates the marker bits and prefix first; the
 /// field-level helpers and tests then share this extraction.
+///
+/// # Panics
+///
+/// Panics if `bytes.len() < 5`.
+#[must_use]
 pub fn pts_ticks(bytes: &[u8]) -> u64 {
     debug_assert!(bytes.len() >= TIMESTAMP_BYTE_COUNT);
     (u64::from((bytes[0] >> 1) & 0x07) << 30)
@@ -73,34 +82,51 @@ pub fn pts_ticks(bytes: &[u8]) -> u64 {
 /// This is primarily fixture support, kept beside [`pts_ticks`] so consumers
 /// do not grow a second copy of the wire layout merely to construct a PES in a
 /// test.
+#[must_use]
 pub fn pts_field(ticks: u64) -> [u8; TIMESTAMP_BYTE_COUNT] {
     let ticks = ticks & (PTS_MODULUS - 1);
     [
-        0x21 | (((ticks >> 30) as u8 & 0x07) << 1),
-        (ticks >> 22) as u8,
-        0x01 | (((ticks >> 15) as u8 & 0x7F) << 1),
-        (ticks >> 7) as u8,
-        0x01 | ((ticks as u8 & 0x7F) << 1),
+        0x21 | (((ticks >> 30).to_le_bytes()[0] & 0x07) << 1),
+        (ticks >> 22).to_le_bytes()[0],
+        0x01 | (((ticks >> 15).to_le_bytes()[0] & 0x7F) << 1),
+        (ticks >> 7).to_le_bytes()[0],
+        0x01 | ((ticks.to_le_bytes()[0] & 0x7F) << 1),
     ]
 }
 
 /// Converts 90 kHz ticks to milliseconds.
-pub fn ticks_to_ms(ticks: u64) -> u64 {
+#[must_use]
+pub const fn ticks_to_ms(ticks: u64) -> u64 {
     ticks / 90
 }
 
 /// Converts 90 kHz ticks to microseconds without first losing the fractional
 /// millisecond portion.
+///
+/// Computed in `u128` to prevent intermediate overflow on large unwrapped tick
+/// counts, saturating at [`u64::MAX`] only if the microsecond result exceeds
+/// `u64`.
+#[must_use]
 pub fn ticks_to_us(ticks: u64) -> u64 {
-    ticks * 100 / 9
+    u64::try_from(u128::from(ticks) * 100 / 9).unwrap_or(u64::MAX)
 }
 
 /// Decodes one five-byte PES timestamp field into milliseconds.
+///
+/// # Panics
+///
+/// Panics if `bytes.len() < 5`.
+#[must_use]
 pub fn pts_to_ms(bytes: &[u8]) -> u64 {
     ticks_to_ms(pts_ticks(bytes))
 }
 
 /// Decodes one five-byte PES timestamp field into microseconds.
+///
+/// # Panics
+///
+/// Panics if `bytes.len() < 5`.
+#[must_use]
 pub fn pts_to_us(bytes: &[u8]) -> u64 {
     ticks_to_us(pts_ticks(bytes))
 }
@@ -124,7 +150,7 @@ pub struct PtsUnwrapOutcome {
 /// mistaken for a nearly 26.5-hour jump.
 ///
 /// Unwrapping deliberately happens in the *ticks* domain. `2^33` ticks is
-/// 95_443_717_688.888... microseconds, not an integer, so using a microsecond
+/// `95_443_717_688.888`... microseconds, not an integer, so using a microsecond
 /// modulus would inject a fractional-microsecond error at every wrap.
 #[derive(Debug, Default)]
 pub struct PtsUnwrap {
@@ -186,16 +212,59 @@ impl PtsUnwrap {
     }
 }
 
+/// Errors raised while parsing or reassembling a packetized elementary stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PacketizedElementaryStreamError {
-    TransportError { packet_identifier: u16 },
-    ScrambledPacket { packet_identifier: u16 },
+    /// A transport packet on `packet_identifier` had `transport_error_indicator` set.
+    TransportError {
+        /// PID carrying the damaged packet.
+        packet_identifier: u16,
+    },
+    /// A transport packet on `packet_identifier` was still transport-scrambled.
+    ScrambledPacket {
+        /// PID carrying the scrambled packet.
+        packet_identifier: u16,
+    },
+    /// PES bytes did not begin with the `0x00 0x00 0x01` start-code prefix.
     InvalidStartCodePrefix,
+    /// PES optional header marker bits, flags, or length were invalid.
     InvalidOptionalHeader,
+    /// A 5-byte PTS or DTS field had invalid prefix or marker bits.
     InvalidTimestamp,
-    PacketTooLarge { maximum: usize, actual: usize },
+    /// Buffered PES size exceeded the assembler's configured maximum.
+    PacketTooLarge {
+        /// Configured byte cap.
+        maximum: usize,
+        /// Attempted packet byte count (saturating on overflow).
+        actual: usize,
+    },
 }
 
+impl fmt::Display for PacketizedElementaryStreamError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TransportError { packet_identifier } => write!(
+                formatter,
+                "transport error on PID 0x{packet_identifier:04x}"
+            ),
+            Self::ScrambledPacket { packet_identifier } => write!(
+                formatter,
+                "scrambled transport packet on PID 0x{packet_identifier:04x}"
+            ),
+            Self::InvalidStartCodePrefix => formatter.write_str("invalid PES start-code prefix"),
+            Self::InvalidOptionalHeader => formatter.write_str("invalid PES optional header"),
+            Self::InvalidTimestamp => formatter.write_str("invalid PES timestamp field"),
+            Self::PacketTooLarge { maximum, actual } => write!(
+                formatter,
+                "PES packet size {actual} exceeds maximum {maximum} bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PacketizedElementaryStreamError {}
+
+/// Convenience result alias for PES parsing and reassembly.
 pub type PesResult<T> = Result<T, PacketizedElementaryStreamError>;
 
 /// Borrowed header and payload view of one 188-byte transport packet.
@@ -206,17 +275,25 @@ pub type PesResult<T> = Result<T, PacketizedElementaryStreamError>;
 /// remain present for [`PesDemux`] to report through [`PesResult`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransportStreamPacketView<'a> {
+    /// `transport_error_indicator` bit from header byte 1.
     pub transport_error_indicator: bool,
+    /// `payload_unit_start_indicator` bit from header byte 1.
     pub payload_unit_start_indicator: bool,
+    /// 13-bit packet identifier (PID).
     pub packet_identifier: u16,
+    /// 2-bit `transport_scrambling_control` field.
     pub scrambling_control: u8,
+    /// 4-bit `continuity_counter` field.
     pub continuity_counter: u8,
+    /// Whether the packet carries a payload.
     pub has_payload: bool,
+    /// Borrowed payload slice (empty when [`Self::has_payload`] is `false`).
     pub payload: &'a [u8],
 }
 
 /// Parses the borrowed fields PES routing needs without allocating a payload
 /// vector or constructing an owned [`TransportStreamPacket`].
+#[must_use]
 pub fn transport_stream_packet_view(packet: &[u8]) -> Option<TransportStreamPacketView<'_>> {
     if packet.len() != TransportStreamPacket::BYTE_COUNT
         || packet[0] != TransportStreamPacket::SYNC_BYTE
@@ -231,7 +308,9 @@ pub fn transport_stream_packet_view(packet: &[u8]) -> Option<TransportStreamPack
     let has_payload = adaptation_field_control & 0x01 != 0;
     let mut payload_offset = 4usize;
     if has_adaptation_field {
-        payload_offset += 1 + usize::from(packet[4]);
+        payload_offset = payload_offset
+            .checked_add(1)
+            .and_then(|offset| offset.checked_add(usize::from(packet[4])))?;
         if payload_offset > packet.len() {
             return None;
         }
@@ -251,16 +330,24 @@ pub fn transport_stream_packet_view(packet: &[u8]) -> Option<TransportStreamPack
     })
 }
 
+/// One reassembled packetized elementary stream packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacketizedElementaryStream {
+    /// Transport PID the packet arrived on.
     pub packet_identifier: u16,
+    /// ISO/IEC 13818-1 `stream_id` byte.
     pub stream_identifier: u8,
+    /// Optional 90 kHz presentation timestamp (unwrapped when routed through [`PesDemux`]).
     pub presentation_timestamp_90khz: Option<u64>,
+    /// Optional 90 kHz decoding timestamp.
     pub decoding_timestamp_90khz: Option<u64>,
+    /// Reassembled elementary-stream payload bytes.
     pub elementary_bytes: Vec<u8>,
 }
 
 impl PacketizedElementaryStream {
+    /// Returns the number of elementary-stream payload bytes.
+    #[must_use]
     pub fn payload_byte_count(&self) -> usize {
         self.elementary_bytes.len()
     }
@@ -273,9 +360,13 @@ impl PacketizedElementaryStream {
 /// complete PES, the same parser yields the complete elementary payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketizedElementaryStreamView<'a> {
+    /// ISO/IEC 13818-1 `stream_id` byte.
     pub stream_identifier: u8,
+    /// Optional 90 kHz presentation timestamp.
     pub presentation_timestamp_90khz: Option<u64>,
+    /// Optional 90 kHz decoding timestamp.
     pub decoding_timestamp_90khz: Option<u64>,
+    /// Borrowed slice of elementary-stream payload bytes.
     pub elementary_bytes: &'a [u8],
 }
 
@@ -284,6 +375,11 @@ pub struct PacketizedElementaryStreamView<'a> {
 /// Kept separate from full optional-header parsing so hot paths that only ask
 /// whether a payload begins a video PES need inspect four bytes, not construct
 /// or validate an unrelated transport object.
+///
+/// # Errors
+///
+/// Returns [`PacketizedElementaryStreamError::InvalidStartCodePrefix`] when
+/// `bytes` is shorter than 4 bytes or does not begin with `[0x00, 0x00, 0x01]`.
 pub fn packetized_elementary_stream_identifier(bytes: &[u8]) -> PesResult<u8> {
     if bytes.len() < 4 || bytes[..3] != [0x00, 0x00, 0x01] {
         return Err(PacketizedElementaryStreamError::InvalidStartCodePrefix);
@@ -292,6 +388,15 @@ pub fn packetized_elementary_stream_identifier(bytes: &[u8]) -> PesResult<u8> {
 }
 
 /// Parses a PES optional header and returns a borrowed elementary-payload view.
+///
+/// # Errors
+///
+/// Returns [`PacketizedElementaryStreamError::InvalidStartCodePrefix`] when
+/// the leading start code is missing,
+/// [`PacketizedElementaryStreamError::InvalidOptionalHeader`] when the header
+/// is truncated or malformed, or
+/// [`PacketizedElementaryStreamError::InvalidTimestamp`] when a PTS/DTS field
+/// fails marker or prefix validation.
 pub fn parse_packetized_elementary_stream(
     bytes: &[u8],
 ) -> PesResult<PacketizedElementaryStreamView<'_>> {
@@ -304,12 +409,11 @@ pub fn parse_packetized_elementary_stream(
     let packet_end = if declared_packet_length == 0 {
         bytes.len()
     } else {
-        (6 + declared_packet_length).min(bytes.len())
+        6usize
+            .checked_add(declared_packet_length)
+            .map_or(bytes.len(), |end| end.min(bytes.len()))
     };
 
-    // ISO/IEC 13818-1 private_stream_2 has no optional PES header. ARIB
-    // superimpose data uses it, so its elementary payload starts immediately
-    // after PES_packet_length and carries no PTS or DTS.
     if stream_identifier == 0xBF {
         return Ok(PacketizedElementaryStreamView {
             stream_identifier,
@@ -323,7 +427,9 @@ pub fn parse_packetized_elementary_stream(
         return Err(PacketizedElementaryStreamError::InvalidOptionalHeader);
     }
     let optional_header_byte_count = usize::from(bytes[8]);
-    let payload_offset = 9 + optional_header_byte_count;
+    let payload_offset = 9usize
+        .checked_add(optional_header_byte_count)
+        .ok_or(PacketizedElementaryStreamError::InvalidOptionalHeader)?;
     if payload_offset > packet_end {
         return Err(PacketizedElementaryStreamError::InvalidOptionalHeader);
     }
@@ -369,11 +475,13 @@ pub struct PacketizedElementaryStreamAssembler {
 
 impl PacketizedElementaryStreamAssembler {
     /// Builds an assembler able to accept every length-declared PES.
+    #[must_use]
     pub fn new(packet_identifier: u16) -> Self {
         Self::with_max(packet_identifier, DECLARED_LENGTH_MAX_PES)
     }
 
     /// Builds an assembler with an explicit per-PES byte limit.
+    #[must_use]
     pub fn with_max(packet_identifier: u16, maximum_packet_byte_count: usize) -> Self {
         Self {
             packet_identifier,
@@ -384,17 +492,26 @@ impl PacketizedElementaryStreamAssembler {
         }
     }
 
+    /// Returns the transport PID this assembler listens to.
+    #[must_use]
     pub fn packet_identifier(&self) -> u16 {
         self.packet_identifier
     }
 
     /// Number of continuity gaps that discarded an in-progress PES.
+    #[must_use]
     pub fn continuity_drop_count(&self) -> u64 {
         self.continuity_drop_count
     }
 
     /// Feeds one transport packet. Any error resets the assembler before it is
     /// propagated to the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PacketizedElementaryStreamError`] when the packet carries a
+    /// transport error or scrambling bits, exceeds the configured PES size cap,
+    /// or fails PES header/timestamp parsing.
     pub fn append(
         &mut self,
         packet: &TransportStreamPacket,
@@ -417,6 +534,11 @@ impl PacketizedElementaryStreamAssembler {
     /// and leaves nothing to flush; an unbounded or truncated final packet is
     /// parsed from the bytes available. Continuity state is retained so a feed
     /// that resumes behaves like one uninterrupted stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PacketizedElementaryStreamError`] if the buffered bytes do not
+    /// form a parseable PES header and timestamp.
     pub fn flush(&mut self) -> PesResult<Option<PacketizedElementaryStream>> {
         let outcome = if self.buffered_bytes.is_empty() {
             Ok(None)
@@ -476,8 +598,6 @@ impl PacketizedElementaryStreamAssembler {
 
         let mut completed = Vec::new();
         if packet.payload_unit_start_indicator {
-            // An unbounded (declared length 0) packet is only terminated by the
-            // arrival of the next unit start.
             if let Some(finished) = self.complete_buffered_packet(true)? {
                 completed.push(finished);
             }
@@ -496,7 +616,12 @@ impl PacketizedElementaryStreamAssembler {
     }
 
     fn append_bounded(&mut self, bytes: &[u8]) -> PesResult<()> {
-        let actual = self.buffered_bytes.len() + bytes.len();
+        let Some(actual) = self.buffered_bytes.len().checked_add(bytes.len()) else {
+            return Err(PacketizedElementaryStreamError::PacketTooLarge {
+                maximum: self.maximum_packet_byte_count,
+                actual: usize::MAX,
+            });
+        };
         if bytes.len() > self.maximum_packet_byte_count || actual > self.maximum_packet_byte_count {
             return Err(PacketizedElementaryStreamError::PacketTooLarge {
                 maximum: self.maximum_packet_byte_count,
@@ -537,7 +662,9 @@ impl PacketizedElementaryStreamAssembler {
             return self.parse_packet(&self.buffered_bytes).map(Some);
         }
 
-        let total_packet_byte_count = 6 + declared_packet_length;
+        let Some(total_packet_byte_count) = 6usize.checked_add(declared_packet_length) else {
+            return Ok(None);
+        };
         if self.buffered_bytes.len() < total_packet_byte_count {
             return Ok(None);
         }
@@ -578,11 +705,13 @@ pub struct PesDemux {
 
 impl PesDemux {
     /// Builds a router able to accept every length-declared PES.
+    #[must_use]
     pub fn new() -> Self {
         Self::with_max(DECLARED_LENGTH_MAX_PES)
     }
 
     /// Builds a router whose watched PIDs all use the given per-PES cap.
+    #[must_use]
     pub fn with_max(maximum_packet_byte_count: usize) -> Self {
         Self {
             assemblers: HashMap::new(),
@@ -604,12 +733,14 @@ impl PesDemux {
     }
 
     /// Whether `packet_identifier` is currently being assembled.
+    #[must_use]
     pub fn watching(&self, packet_identifier: u16) -> bool {
         self.assemblers.contains_key(&packet_identifier)
     }
 
     /// Continuity gaps observed by one watched PID, or zero when it is not
     /// watched.
+    #[must_use]
     pub fn continuity_drop_count(&self, packet_identifier: u16) -> u64 {
         self.assemblers.get(&packet_identifier).map_or(
             0,
@@ -618,6 +749,11 @@ impl PesDemux {
     }
 
     /// Feeds one raw 188-byte packet without allocating a payload vector.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`PacketizedElementaryStreamError`] reported by the
+    /// watched PID's assembler.
     pub fn push(&mut self, packet: &[u8; 188]) -> PesResult<Vec<PacketizedElementaryStream>> {
         let Some(packet) = transport_stream_packet_view(packet) else {
             return Ok(Vec::new());
@@ -626,6 +762,11 @@ impl PesDemux {
     }
 
     /// Feeds an already-decoded transport packet.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`PacketizedElementaryStreamError`] reported by the
+    /// watched PID's assembler.
     pub fn push_parsed(
         &mut self,
         packet: &TransportStreamPacket,
@@ -711,12 +852,11 @@ mod tests {
         };
 
         let mut bytes = vec![0x00, 0x00, 0x01, stream_identifier];
-        let body_length = 3 + optional.len() + payload.len();
-        bytes.push(((body_length >> 8) & 0xFF) as u8);
-        bytes.push((body_length & 0xFF) as u8);
-        bytes.push(0x80); // marker bits '10'
+        let body_length = u16::try_from(3 + optional.len() + payload.len()).unwrap();
+        bytes.extend_from_slice(&body_length.to_be_bytes());
+        bytes.push(0x80);
         bytes.push(flags);
-        bytes.push(optional.len() as u8);
+        bytes.push(u8::try_from(optional.len()).unwrap());
         bytes.extend_from_slice(&optional);
         bytes.extend_from_slice(payload);
         bytes
@@ -733,11 +873,39 @@ mod tests {
                     bytes[1] |= 0x40;
                 }
                 bytes[2] = (pid & 0xFF) as u8;
-                bytes[3] = 0x10 | ((first_continuity + index as u8) & 0x0F);
+                let step = u8::try_from(index & 0x0F).unwrap();
+                bytes[3] = 0x10 | (first_continuity.wrapping_add(step) & 0x0F);
                 bytes[4..4 + chunk.len()].copy_from_slice(chunk);
                 TransportStreamPacket::parse(&bytes).unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn ticks_to_us_handles_large_values_without_intermediate_overflow() {
+        let large = u64::MAX / 50;
+        let expected = u64::try_from(u128::from(large) * 100 / 9).unwrap();
+        assert_eq!(ticks_to_us(large), expected);
+        assert_eq!(ticks_to_us(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn error_variants_implement_display() {
+        assert!(
+            PacketizedElementaryStreamError::TransportError {
+                packet_identifier: 0x0100
+            }
+            .to_string()
+            .contains("0x0100")
+        );
+        assert!(
+            PacketizedElementaryStreamError::PacketTooLarge {
+                maximum: 128,
+                actual: 256
+            }
+            .to_string()
+            .contains("256")
+        );
     }
 
     #[test]
@@ -764,11 +932,11 @@ mod tests {
         assert_eq!(signed_pts_delta(PTS_MODULUS - 45_000, 45_000), -90_000);
         assert_eq!(
             signed_pts_delta(PTS_HALF_RANGE - 1, 0),
-            PTS_HALF_RANGE as i64 - 1
+            PTS_HALF_RANGE.cast_signed() - 1
         );
         assert_eq!(
             signed_pts_delta(PTS_HALF_RANGE, 0),
-            -(PTS_HALF_RANGE as i64)
+            -PTS_HALF_RANGE.cast_signed()
         );
     }
 
@@ -848,19 +1016,16 @@ mod tests {
 
     #[test]
     fn assembles_a_bounded_packet_with_pts_only() {
-        // Arrange
         let payload = [0xAA; 32];
         let pes = pes_packet(0xE0, Some(90_000), None, &payload);
         let packets = transport_packets(0x0100, &pes, 0);
         let mut assembler = PacketizedElementaryStreamAssembler::new(0x0100);
 
-        // Act
         let completed: Vec<_> = packets
             .iter()
             .flat_map(|packet| assembler.append(packet).unwrap())
             .collect();
 
-        // Assert
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].stream_identifier, 0xE0);
         assert_eq!(completed[0].presentation_timestamp_90khz, Some(90_000));
@@ -909,7 +1074,7 @@ mod tests {
         let packets = transport_packets(0x0200, &pes, 0);
         let mut assembler = PacketizedElementaryStreamAssembler::new(0x0100);
 
-        assert!(assembler.append(&packets[0]).unwrap().is_empty());
+        assert_eq!(assembler.append(&packets[0]).unwrap(), Vec::new());
     }
 
     #[test]
@@ -945,7 +1110,7 @@ mod tests {
     #[test]
     fn rejects_a_payload_without_the_start_code_prefix() {
         let mut pes = pes_packet(0xE0, None, None, &[0x01]);
-        pes[2] = 0x02; // 00 00 02 is not a PES start code
+        pes[2] = 0x02;
         let packets = transport_packets(0x0100, &pes, 0);
         let mut assembler = PacketizedElementaryStreamAssembler::new(0x0100);
 
@@ -984,7 +1149,7 @@ mod tests {
                 transport_priority: false,
                 packet_identifier: 0x0100,
                 scrambling_control: 0,
-                continuity_counter: index as u8 & 0x0F,
+                continuity_counter: u8::try_from(index & 0x0F).unwrap(),
                 has_adaptation_field: chunk.len() < 184,
                 has_payload: true,
                 payload: chunk.to_vec(),
@@ -1005,7 +1170,7 @@ mod tests {
     #[test]
     fn rejects_an_optional_header_without_its_marker_bits() {
         let mut pes = pes_packet(0xE0, None, None, &[0x01, 0x02, 0x03]);
-        pes[6] = 0x40; // marker bits must be '10'
+        pes[6] = 0x40;
         let packets = transport_packets(0x0100, &pes, 0);
         let mut assembler = PacketizedElementaryStreamAssembler::new(0x0100);
 
@@ -1022,9 +1187,9 @@ mod tests {
         bad[6] = 0x40;
         let mut assembler = PacketizedElementaryStreamAssembler::new(0x0100);
 
-        assert!(assembler
+        assembler
             .append(&transport_packets(0x0100, &bad, 0)[0])
-            .is_err());
+            .unwrap_err();
         let completed: Vec<_> = transport_packets(0x0100, &good, 0)
             .iter()
             .flat_map(|packet| assembler.append(packet).unwrap())
@@ -1036,10 +1201,6 @@ mod tests {
 
     #[test]
     fn an_unbounded_packet_completes_on_the_next_unit_start() {
-        // Declared length 0 (legal for video): terminated by the next start.
-        // The payload is sized to fill the 184-byte transport payload exactly
-        // (9 PES header + 5 PTS bytes + 170), because an unbounded packet has
-        // no length to stop at and would otherwise absorb the trailing filler.
         let payload = [0x77; 170];
         let mut unbounded = pes_packet(0xE0, Some(90_000), None, &payload);
         unbounded[4] = 0;
@@ -1051,12 +1212,10 @@ mod tests {
             .iter()
             .flat_map(|packet| assembler.append(packet).unwrap())
             .collect();
-        assert!(completed_before.is_empty());
+        assert_eq!(completed_before, Vec::new());
 
-        // The next unit start both flushes the unbounded packet and completes
-        // its own bounded packet, so a single append yields two.
         let next = pes_packet(0xE0, Some(93_000), None, &[0x22; 8]);
-        let continuity = first.len() as u8;
+        let continuity = u8::try_from(first.len() & 0x0F).unwrap();
         let completed = assembler
             .append(&transport_packets(0x0100, &next, continuity)[0])
             .unwrap();
@@ -1111,11 +1270,11 @@ mod tests {
     fn unbounded_video_pes_packet(stream_identifier: u8, pts: u64, payload: &[u8]) -> Vec<u8> {
         let optional = timestamp_bytes(pts, 2);
         let mut bytes = vec![0x00, 0x00, 0x01, stream_identifier];
-        bytes.push(0x00); // PES_packet_length high byte -- zero declares "unbounded"
-        bytes.push(0x00); // PES_packet_length low byte
-        bytes.push(0x80); // marker bits '10'
-        bytes.push(0x80); // PTS-only flag
-        bytes.push(optional.len() as u8);
+        bytes.push(0x00);
+        bytes.push(0x00);
+        bytes.push(0x80);
+        bytes.push(0x80);
+        bytes.push(u8::try_from(optional.len()).unwrap());
         bytes.extend_from_slice(&optional);
         bytes.extend_from_slice(payload);
         bytes
@@ -1124,16 +1283,6 @@ mod tests {
     #[test]
     fn synthetic_unbounded_video_pes_needs_the_unbounded_cap() {
         const VIDEO_PID: u16 = 0x0111;
-        // `unbounded_video_pes_packet` writes a 9-byte PES prefix (start
-        // code, stream id, zeroed PES_packet_length, marker byte, flags
-        // byte, optional-header length byte) plus a `TIMESTAMP_BYTE_COUNT`
-        // PTS field before the payload. Round the minimum payload down to
-        // whatever header-plus-payload total lands on an exact 184-byte TS
-        // packet boundary, so no final TS packet is ever partial --
-        // `transport_packets` then never pads a short last chunk, so no
-        // filler byte can be folded into the reassembled PES, and the byte
-        // count asserted below is honestly every byte this test put on the
-        // wire.
         const PES_HEADER_BYTE_COUNT: usize = 9 + TIMESTAMP_BYTE_COUNT;
         const MINIMUM_PAYLOAD_BYTE_COUNT: usize = DECLARED_LENGTH_MAX_PES + 4_096;
         const UNALIGNED_TOTAL_BYTE_COUNT: usize =
@@ -1142,26 +1291,23 @@ mod tests {
             UNALIGNED_TOTAL_BYTE_COUNT - (UNALIGNED_TOTAL_BYTE_COUNT % 184);
         const PAYLOAD_BYTE_COUNT: usize = ALIGNED_TOTAL_BYTE_COUNT - PES_HEADER_BYTE_COUNT;
         let payload: Vec<u8> = (0..PAYLOAD_BYTE_COUNT)
-            .map(|index| (index % 256) as u8)
+            .map(|index| u8::try_from(index % 256).unwrap())
             .collect();
         let pes = unbounded_video_pes_packet(0xE0, 90_000, &payload);
         let video_packets = transport_packets(VIDEO_PID, &pes, 0);
 
-        // A real capture opens with a run of transport-scrambled packets
-        // before the descrambler is armed; the router must surface each as
-        // `ScrambledPacket` rather than folding it into the elementary
-        // stream, and must recover cleanly once clear packets resume.
         let junk_pes = pes_packet(0xE0, None, None, &[0u8; 512]);
         let mut scrambled_prefix_packets = transport_packets(VIDEO_PID, &junk_pes, 0);
         for packet in &mut scrambled_prefix_packets {
             packet.scrambling_control = 2;
         }
 
-        // A trailing unit-start packet is what actually flushes an
-        // unbounded (declared-length-zero) PES: the assembler has no other
-        // signal that the access unit ended.
         let closing_pes = pes_packet(0xE0, Some(90_100), None, &[0xAB; 8]);
-        let closing_packets = transport_packets(VIDEO_PID, &closing_pes, video_packets.len() as u8);
+        let closing_packets = transport_packets(
+            VIDEO_PID,
+            &closing_pes,
+            u8::try_from(video_packets.len() & 0x0F).unwrap(),
+        );
 
         let mut unbounded = PesDemux::with_max(UNBOUNDED_MAX_PES);
         unbounded.watch(VIDEO_PID);
@@ -1190,16 +1336,6 @@ mod tests {
     #[test]
     fn synthetic_unbounded_video_pes_exceeds_the_declared_length_cap() {
         const VIDEO_PID: u16 = 0x0111;
-        // `unbounded_video_pes_packet` writes a 9-byte PES prefix (start
-        // code, stream id, zeroed PES_packet_length, marker byte, flags
-        // byte, optional-header length byte) plus a `TIMESTAMP_BYTE_COUNT`
-        // PTS field before the payload. Round the minimum payload down to
-        // whatever header-plus-payload total lands on an exact 184-byte TS
-        // packet boundary, so no final TS packet is ever partial --
-        // `transport_packets` then never pads a short last chunk, so no
-        // filler byte can be folded into the reassembled PES, and the byte
-        // count asserted below is honestly every byte this test put on the
-        // wire.
         const PES_HEADER_BYTE_COUNT: usize = 9 + TIMESTAMP_BYTE_COUNT;
         const MINIMUM_PAYLOAD_BYTE_COUNT: usize = DECLARED_LENGTH_MAX_PES + 4_096;
         const UNALIGNED_TOTAL_BYTE_COUNT: usize =
@@ -1208,7 +1344,7 @@ mod tests {
             UNALIGNED_TOTAL_BYTE_COUNT - (UNALIGNED_TOTAL_BYTE_COUNT % 184);
         const PAYLOAD_BYTE_COUNT: usize = ALIGNED_TOTAL_BYTE_COUNT - PES_HEADER_BYTE_COUNT;
         let payload: Vec<u8> = (0..PAYLOAD_BYTE_COUNT)
-            .map(|index| (index % 256) as u8)
+            .map(|index| u8::try_from(index % 256).unwrap())
             .collect();
         let pes = unbounded_video_pes_packet(0xE0, 90_000, &payload);
         let video_packets = transport_packets(VIDEO_PID, &pes, 0);
