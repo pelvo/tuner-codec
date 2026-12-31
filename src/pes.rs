@@ -1022,9 +1022,11 @@ mod tests {
         bad[6] = 0x40;
         let mut assembler = PacketizedElementaryStreamAssembler::new(0x0100);
 
-        assert!(assembler
-            .append(&transport_packets(0x0100, &bad, 0)[0])
-            .is_err());
+        assert!(
+            assembler
+                .append(&transport_packets(0x0100, &bad, 0)[0])
+                .is_err()
+        );
         let completed: Vec<_> = transport_packets(0x0100, &good, 0)
             .iter()
             .flat_map(|packet| assembler.append(packet).unwrap())

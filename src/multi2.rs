@@ -361,9 +361,8 @@ impl Multi2 {
             return Err(Multi2Error::EmptyBuffer);
         }
         let mut chain = self.cbc_init;
-        let full = buf.len() / 8 * 8;
-        let (body, tail) = buf.split_at_mut(full);
-        for blk in body.chunks_exact_mut(8) {
+        let (blocks, tail) = buf.as_chunks_mut::<8>();
+        for blk in blocks {
             let mut src = CoreData::from_be(blk);
             src.l ^= chain.l;
             src.r ^= chain.r;
@@ -388,9 +387,8 @@ impl Multi2 {
             return Err(Multi2Error::EmptyBuffer);
         }
         let mut cbc = self.cbc_init;
-        let full = buf.len() / 8 * 8;
-        let (body, tail) = buf.split_at_mut(full);
-        for blk in body.chunks_exact_mut(8) {
+        let (blocks, tail) = buf.as_chunks_mut::<8>();
+        for blk in blocks {
             let src = CoreData::from_be(blk);
             let mut dst = core_decrypt(src, w, self.round);
             dst.l ^= cbc.l;
@@ -485,8 +483,8 @@ impl Multi2 {
         }
 
         let mut counts = DescrambleDispositionCounts::default();
-        for chunk in packets.chunks_exact_mut(TS_PACKET_LEN) {
-            let packet: &mut [u8; TS_PACKET_LEN] = chunk.try_into().unwrap();
+        let (chunks, _) = packets.as_chunks_mut::<TS_PACKET_LEN>();
+        for packet in chunks {
             match self.descramble_ts_packet(packet)? {
                 TsAction::Decrypted => counts.decrypted += 1,
                 TsAction::Unscrambled => counts.unscrambled += 1,
