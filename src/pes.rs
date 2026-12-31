@@ -83,18 +83,14 @@ pub fn pts_ticks(bytes: &[u8]) -> u64 {
 /// do not grow a second copy of the wire layout merely to construct a PES in a
 /// test.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "each masked shift intentionally extracts one byte of the 33-bit timestamp"
-)]
 pub fn pts_field(ticks: u64) -> [u8; TIMESTAMP_BYTE_COUNT] {
     let ticks = ticks & (PTS_MODULUS - 1);
     [
-        0x21 | (((ticks >> 30) as u8 & 0x07) << 1),
-        (ticks >> 22) as u8,
-        0x01 | (((ticks >> 15) as u8 & 0x7F) << 1),
-        (ticks >> 7) as u8,
-        0x01 | ((ticks as u8 & 0x7F) << 1),
+        0x21 | (((ticks >> 30).to_le_bytes()[0] & 0x07) << 1),
+        (ticks >> 22).to_le_bytes()[0],
+        0x01 | (((ticks >> 15).to_le_bytes()[0] & 0x7F) << 1),
+        (ticks >> 7).to_le_bytes()[0],
+        0x01 | ((ticks.to_le_bytes()[0] & 0x7F) << 1),
     ]
 }
 

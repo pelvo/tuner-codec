@@ -57,7 +57,7 @@
 
 use std::fmt;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::descramble::DescrambleDispositionCounts;
 
@@ -282,6 +282,8 @@ impl Drop for Multi2 {
         self.wrk.zeroize();
     }
 }
+
+impl ZeroizeOnDrop for Multi2 {}
 
 impl Multi2 {
     /// Create a cipher with the given 256-bit system key and 64-bit CBC init
