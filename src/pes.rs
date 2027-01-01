@@ -591,10 +591,38 @@ impl PacketizedElementaryStreamAssembler {
         &mut self,
         packet: TransportStreamPacketView<'_>,
     ) -> PesResult<Vec<PacketizedElementaryStream>> {
+        let mut completed = Vec::new();
+        self.append_view_with(packet, |stream| {
+            if completed.is_empty() {
+                completed.reserve_exact(1);
+            }
+            completed.push(stream);
+        })?;
+        Ok(completed)
+    }
+
+    /// Feeds one borrowed transport-packet view and delivers each completed PES
+    /// to `on_pes` without allocating an outer result vector.
+    ///
+    /// Packets for another PID are ignored without touching assembler state.
+    /// Any error resets the assembler before it is propagated to the caller and
+    /// does not invoke `on_pes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PacketizedElementaryStreamError`] when the packet carries a
+    /// transport error or scrambling bits, exceeds the configured PES size cap,
+    /// or fails PES header/timestamp parsing.
+    #[optimize(speed)]
+    pub fn append_view_with(
+        &mut self,
+        packet: TransportStreamPacketView<'_>,
+        mut on_pes: impl FnMut(PacketizedElementaryStream),
+    ) -> Result<(), PacketizedElementaryStreamError> {
         if packet.packet_identifier != self.packet_identifier {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let outcome = self.append_validated(packet);
+        let outcome = self.append_validated_with(packet, &mut on_pes);
         if outcome.is_err() {
             self.reset();
         }
@@ -602,10 +630,11 @@ impl PacketizedElementaryStreamAssembler {
     }
 
     #[optimize(speed)]
-    fn append_validated(
+    fn append_validated_with(
         &mut self,
         packet: TransportStreamPacketView<'_>,
-    ) -> PesResult<Vec<PacketizedElementaryStream>> {
+        mut on_pes: impl FnMut(PacketizedElementaryStream),
+    ) -> PesResult<()> {
         if packet.transport_error_indicator {
             std::hint::cold_path();
             return Err(PacketizedElementaryStreamError::TransportError {
@@ -619,12 +648,12 @@ impl PacketizedElementaryStreamAssembler {
             });
         }
         if !packet.has_payload {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         if let Some(last) = self.last_continuity_counter {
             if packet.continuity_counter == last {
-                return Ok(Vec::new());
+                return Ok(());
             }
             if packet.continuity_counter != (last + 1) & 0x0F {
                 std::hint::cold_path();
@@ -632,18 +661,14 @@ impl PacketizedElementaryStreamAssembler {
                 self.buffered_bytes.clear();
                 if !packet.payload_unit_start_indicator {
                     self.last_continuity_counter = Some(packet.continuity_counter);
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
             }
         }
         self.last_continuity_counter = Some(packet.continuity_counter);
 
-        let mut completed = Vec::new();
         if packet.payload_unit_start_indicator {
-            if let Some(finished) = self.complete_buffered_packet(true)? {
-                completed.reserve_exact(1);
-                completed.push(finished);
-            }
+            let prior = self.complete_buffered_packet(true)?;
             self.buffered_bytes.clear();
 
             if packet.payload.len() > self.maximum_packet_byte_count {
@@ -661,28 +686,31 @@ impl PacketizedElementaryStreamAssembler {
                     let total = 6 + declared;
                     if packet.payload.len() >= total {
                         let finished = self.parse_packet(&packet.payload[..total])?;
-                        if completed.is_empty() {
-                            completed.reserve_exact(1);
+                        if let Some(prior) = prior {
+                            on_pes(prior);
                         }
-                        completed.push(finished);
-                        return Ok(completed);
+                        on_pes(finished);
+                        return Ok(());
                     }
                 }
             }
             self.buffered_bytes.extend_from_slice(packet.payload);
-            return Ok(completed);
-        } else if self.buffered_bytes.is_empty() {
-            return Ok(completed);
+            if let Some(prior) = prior {
+                on_pes(prior);
+            }
+            return Ok(());
+        }
+        if self.buffered_bytes.is_empty() {
+            return Ok(());
         }
 
         self.append_bounded(packet.payload)?;
         Self::validate_start_code_prefix_slice(&self.buffered_bytes)?;
         if let Some(finished) = self.complete_buffered_packet(false)? {
-            completed.reserve_exact(1);
-            completed.push(finished);
             self.buffered_bytes.clear();
+            on_pes(finished);
         }
-        Ok(completed)
+        Ok(())
     }
 
     fn append_bounded(&mut self, bytes: &[u8]) -> PesResult<()> {
@@ -1438,5 +1466,72 @@ mod tests {
         };
         assert_eq!(maximum, DECLARED_LENGTH_MAX_PES);
         assert!(actual > maximum);
+    }
+
+    #[test]
+    fn append_view_with_delivers_multiple_packets_and_stays_atomic_on_error() {
+        let first_payload = [0x77; 170];
+        let mut unbounded = pes_packet(0xE0, Some(90_000), None, &first_payload);
+        unbounded[4] = 0;
+        unbounded[5] = 0;
+        let first_ts = transport_packets(0x0100, &unbounded, 0);
+
+        let mut assembler = PacketizedElementaryStreamAssembler::new(0x0100);
+        let mut delivered = Vec::new();
+        for packet in &first_ts {
+            assembler
+                .append_view_with(TransportStreamPacketView::from(packet), |pes| {
+                    delivered.push(pes);
+                })
+                .unwrap();
+        }
+        assert_eq!(delivered, Vec::new());
+
+        let other_pid = transport_packets(0x0200, &pes_packet(0xE0, None, None, &[1, 2]), 0);
+        assembler
+            .append_view_with(TransportStreamPacketView::from(&other_pid[0]), |pes| {
+                delivered.push(pes);
+            })
+            .unwrap();
+        assert_eq!(delivered, Vec::new());
+
+        let mut bad_next = pes_packet(0xE0, Some(91_000), None, &[0x99; 4]);
+        bad_next[2] = 0x02;
+        let bad_cc = u8::try_from(first_ts.len() & 0x0F).unwrap();
+        let bad_ts = transport_packets(0x0100, &bad_next, bad_cc);
+        let err = assembler
+            .append_view_with(TransportStreamPacketView::from(&bad_ts[0]), |pes| {
+                delivered.push(pes);
+            })
+            .unwrap_err();
+        assert_eq!(err, PacketizedElementaryStreamError::InvalidStartCodePrefix);
+        assert_eq!(
+            delivered,
+            Vec::new(),
+            "error on new PUSI must not emit prior unbounded PES"
+        );
+
+        let unbounded_ts = transport_packets(0x0100, &unbounded, 0);
+        for packet in &unbounded_ts {
+            assembler
+                .append_view_with(TransportStreamPacketView::from(packet), |pes| {
+                    delivered.push(pes);
+                })
+                .unwrap();
+        }
+        let closing = pes_packet(0xE0, Some(93_000), None, &[0x22; 8]);
+        let closing_cc = u8::try_from(unbounded_ts.len() & 0x0F).unwrap();
+        let closing_ts = transport_packets(0x0100, &closing, closing_cc);
+        assembler
+            .append_view_with(TransportStreamPacketView::from(&closing_ts[0]), |pes| {
+                delivered.push(pes);
+            })
+            .unwrap();
+
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0].presentation_timestamp_90khz, Some(90_000));
+        assert_eq!(delivered[0].elementary_bytes, first_payload);
+        assert_eq!(delivered[1].presentation_timestamp_90khz, Some(93_000));
+        assert_eq!(delivered[1].elementary_bytes, [0x22; 8]);
     }
 }

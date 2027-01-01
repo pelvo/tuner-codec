@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+use crate::pes::{TransportStreamPacketView, transport_stream_packet_view};
+
 /// Errors raised while decoding a single 188-byte transport packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportStreamPacketError {
@@ -201,15 +203,53 @@ impl TransportStreamFramer {
         &mut self,
         bytes: &[u8],
     ) -> Result<Vec<TransportStreamPacket>, TransportStreamFramerError> {
+        let combined = self.checked_combined_len(bytes.len())?;
+        let mut packets = Vec::with_capacity(combined / TransportStreamPacket::BYTE_COUNT);
+        self.append_synchronized(bytes, |raw| {
+            if let Ok(packet) = TransportStreamPacket::parse(raw) {
+                packets.push(packet);
+            }
+        });
+        Ok(packets)
+    }
+
+    /// Appends `bytes` and delivers each complete, synchronized packet as a
+    /// borrowed view without allocating per-packet payload vectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportStreamFramerError::InputTooLarge`] when buffering
+    /// `bytes` would exceed [`Self::MAXIMUM_INPUT_BYTE_COUNT`].
+    #[optimize(speed)]
+    pub fn append_views(
+        &mut self,
+        bytes: &[u8],
+        mut on_packet: impl FnMut(TransportStreamPacketView<'_>),
+    ) -> Result<(), TransportStreamFramerError> {
+        self.checked_combined_len(bytes.len())?;
+        self.append_synchronized(bytes, |raw| {
+            if let Some(view) = transport_stream_packet_view(raw) {
+                on_packet(view);
+            }
+        });
+        Ok(())
+    }
+
+    #[inline]
+    fn checked_combined_len(
+        &self,
+        incoming_len: usize,
+    ) -> Result<usize, TransportStreamFramerError> {
         let unread = self.buffered_bytes.len() - self.pos;
-        let Some(combined) = unread.checked_add(bytes.len()) else {
+        let Some(combined) = unread.checked_add(incoming_len) else {
             std::hint::cold_path();
             return Err(TransportStreamFramerError::InputTooLarge {
                 maximum: Self::MAXIMUM_INPUT_BYTE_COUNT,
                 actual: usize::MAX,
             });
         };
-        if bytes.len() > Self::MAXIMUM_INPUT_BYTE_COUNT || combined > Self::MAXIMUM_INPUT_BYTE_COUNT
+        if incoming_len > Self::MAXIMUM_INPUT_BYTE_COUNT
+            || combined > Self::MAXIMUM_INPUT_BYTE_COUNT
         {
             std::hint::cold_path();
             return Err(TransportStreamFramerError::InputTooLarge {
@@ -217,16 +257,20 @@ impl TransportStreamFramer {
                 actual: combined,
             });
         }
+        Ok(combined)
+    }
 
-        let mut packets = Vec::with_capacity(combined / TransportStreamPacket::BYTE_COUNT);
+    #[optimize(speed)]
+    fn append_synchronized(&mut self, bytes: &[u8], on_packet: impl FnMut(&[u8])) {
+        let unread = self.buffered_bytes.len() - self.pos;
         if unread == 0 {
-            let consumed = Self::drain_synchronized_slice(bytes, &mut packets);
+            let consumed = Self::drain_synchronized_slice(bytes, on_packet);
             if consumed < bytes.len() {
                 self.buffered_bytes.clear();
                 self.pos = 0;
                 self.buffered_bytes.extend_from_slice(&bytes[consumed..]);
             }
-            return Ok(packets);
+            return;
         }
 
         if self.pos > 0
@@ -237,7 +281,7 @@ impl TransportStreamFramer {
         }
         self.buffered_bytes.extend_from_slice(bytes);
         let consumed_rel =
-            Self::drain_synchronized_slice(&self.buffered_bytes[self.pos..], &mut packets);
+            Self::drain_synchronized_slice(&self.buffered_bytes[self.pos..], on_packet);
         self.pos += consumed_rel;
 
         if self.pos == self.buffered_bytes.len() {
@@ -246,11 +290,10 @@ impl TransportStreamFramer {
         } else if self.pos >= Self::COMPACT_THRESHOLD {
             self.compact();
         }
-        Ok(packets)
     }
 
     #[optimize(speed)]
-    fn drain_synchronized_slice(source: &[u8], packets: &mut Vec<TransportStreamPacket>) -> usize {
+    fn drain_synchronized_slice(source: &[u8], mut on_packet: impl FnMut(&[u8])) -> usize {
         let mut consumed = 0usize;
         while source.len() - consumed >= TransportStreamPacket::BYTE_COUNT {
             let remaining = source.len() - consumed;
@@ -269,9 +312,7 @@ impl TransportStreamFramer {
                 }
             }
             let end = consumed + TransportStreamPacket::BYTE_COUNT;
-            if let Ok(packet) = TransportStreamPacket::parse(&source[consumed..end]) {
-                packets.push(packet);
-            }
+            on_packet(&source[consumed..end]);
             consumed = end;
         }
         consumed
@@ -475,5 +516,89 @@ mod tests {
         }
         assert_eq!(total, 120);
         assert!(framer.pos < TransportStreamFramer::COMPACT_THRESHOLD);
+    }
+
+    #[test]
+    fn framer_append_views_matches_append_across_resync_splits_and_invalid_packets() {
+        let mut feed = vec![0xAAu8; 9];
+
+        let mut p1 = packet(0x0100, 0x01);
+        p1[1] |= 0x40;
+        p1[3] |= 0x05;
+        p1[4..8].copy_from_slice(&[0x10, 0x20, 0x30, 0x40]);
+        feed.extend_from_slice(&p1);
+
+        let reserved_afc = packet(0x0101, 0x00);
+        feed.extend_from_slice(&reserved_afc);
+
+        let mut af_only = packet(0x0102, 0x02);
+        af_only[4] = 12;
+        feed.extend_from_slice(&af_only);
+
+        let mut oversized_af = packet(0x0103, 0x03);
+        oversized_af[4] = 200;
+        feed.extend_from_slice(&oversized_af);
+
+        let mut p2 = packet(0x0104, 0x03);
+        p2[3] |= 0x80 | 0x0A;
+        p2[4] = 3;
+        p2[8..12].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        feed.extend_from_slice(&p2);
+
+        let mut owned_framer = TransportStreamFramer::new();
+        let mut view_framer = TransportStreamFramer::new();
+        let mut owned_packets = Vec::new();
+        let mut seen_views = Vec::new();
+
+        for chunk in feed.chunks(113) {
+            owned_packets.extend(owned_framer.append(chunk).unwrap());
+            view_framer
+                .append_views(chunk, |view| {
+                    seen_views.push((
+                        view.transport_error_indicator,
+                        view.payload_unit_start_indicator,
+                        view.packet_identifier,
+                        view.scrambling_control,
+                        view.continuity_counter,
+                        view.has_payload,
+                        view.payload.to_vec(),
+                    ));
+                })
+                .unwrap();
+        }
+
+        let expected: Vec<_> = owned_packets
+            .iter()
+            .map(|p| {
+                (
+                    p.transport_error_indicator,
+                    p.payload_unit_start_indicator,
+                    p.packet_identifier,
+                    p.scrambling_control,
+                    p.continuity_counter,
+                    p.has_payload,
+                    p.payload.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(seen_views.len(), 3);
+        assert_eq!(seen_views, expected);
+    }
+
+    #[test]
+    fn framer_append_views_rejects_oversized_input() {
+        let mut framer = TransportStreamFramer::new();
+        let oversized = vec![0u8; TransportStreamFramer::MAXIMUM_INPUT_BYTE_COUNT + 1];
+        let mut count = 0usize;
+
+        let error = framer.append_views(&oversized, |_| count += 1).unwrap_err();
+        assert_eq!(count, 0);
+        assert_eq!(
+            error,
+            TransportStreamFramerError::InputTooLarge {
+                maximum: TransportStreamFramer::MAXIMUM_INPUT_BYTE_COUNT,
+                actual: TransportStreamFramer::MAXIMUM_INPUT_BYTE_COUNT + 1,
+            }
+        );
     }
 }

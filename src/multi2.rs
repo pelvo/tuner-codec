@@ -310,7 +310,8 @@ fn core_decrypt_lanes_4rounds<const N: usize>(d: &mut CoreLanes<N>, w: &[u32; 8]
     }
 }
 
-#[optimize(speed)]
+#[cold]
+#[optimize(size)]
 #[inline(never)]
 fn core_decrypt_lanes_nrounds<const N: usize>(d: &mut CoreLanes<N>, w: &[u32; 8], round: u32) {
     for _ in 0..round {
@@ -344,53 +345,16 @@ fn core_decrypt_lanes<const N: usize, const DEFAULT_ROUNDS: bool>(
 
 #[optimize(speed)]
 #[inline]
-fn decrypt_cbc_wide<const N: usize, const DEFAULT_ROUNDS: bool>(
-    cbc: &mut CoreData,
-    w: &[u32; 8],
-    round: u32,
-    groups: &mut [[[u8; 8]; N]],
-) {
-    for group in groups {
-        let mut src = CoreLanes {
-            l: [0u32; N],
-            r: [0u32; N],
-        };
-        for i in 0..N {
-            let block = CoreData::from_be(group[i]);
-            src.l[i] = block.l;
-            src.r[i] = block.r;
-        }
-        let mut dst = src;
-        core_decrypt_lanes::<N, DEFAULT_ROUNDS>(&mut dst, w, round);
-        dst.l[0] ^= cbc.l;
-        dst.r[0] ^= cbc.r;
-        for i in 1..N {
-            dst.l[i] ^= src.l[i - 1];
-            dst.r[i] ^= src.r[i - 1];
-        }
-        *cbc = CoreData {
-            l: src.l[N - 1],
-            r: src.r[N - 1],
-        };
-        for i in 0..N {
-            group[i] = CoreData {
-                l: dst.l[i],
-                r: dst.r[i],
-            }
-            .to_be();
-        }
-    }
-}
-
-#[optimize(speed)]
-#[inline]
-fn decrypt_cbc_partial<const N: usize, const DEFAULT_ROUNDS: bool>(
+fn decrypt_cbc_lanes<const N: usize, const DEFAULT_ROUNDS: bool>(
     cbc: &mut CoreData,
     w: &[u32; 8],
     round: u32,
     blocks: &mut [[u8; 8]],
 ) {
     let count = blocks.len().min(N);
+    if count == 0 {
+        return;
+    }
     let mut src = CoreLanes {
         l: [0u32; N],
         r: [0u32; N],
@@ -427,7 +391,9 @@ fn decrypt_cbc_inner<const DEFAULT_ROUNDS: bool>(
     let mut cbc = init_cbc;
     let (blocks, tail) = buf.as_chunks_mut::<8>();
     let (groups8, rem) = blocks.as_chunks_mut::<8>();
-    decrypt_cbc_wide::<8, DEFAULT_ROUNDS>(&mut cbc, w, round, groups8);
+    for group in groups8 {
+        decrypt_cbc_lanes::<8, DEFAULT_ROUNDS>(&mut cbc, w, round, group);
+    }
 
     match rem.len() {
         0 => {}
@@ -443,8 +409,8 @@ fn decrypt_cbc_inner<const DEFAULT_ROUNDS: bool>(
             cbc = src;
             rem[0] = dst.to_be();
         }
-        2..=4 => decrypt_cbc_partial::<4, DEFAULT_ROUNDS>(&mut cbc, w, round, rem),
-        _ => decrypt_cbc_partial::<8, DEFAULT_ROUNDS>(&mut cbc, w, round, rem),
+        2..=4 => decrypt_cbc_lanes::<4, DEFAULT_ROUNDS>(&mut cbc, w, round, rem),
+        _ => decrypt_cbc_lanes::<8, DEFAULT_ROUNDS>(&mut cbc, w, round, rem),
     }
 
     if !tail.is_empty() {
@@ -637,6 +603,17 @@ impl Multi2 {
         Ok(())
     }
 
+    #[optimize(speed)]
+    #[inline]
+    fn decrypt_cbc_with_work_key(&self, w: &[u32; 8], buf: &mut [u8]) {
+        if self.round == DEFAULT_ROUND {
+            decrypt_cbc_inner::<true>(self.cbc_init, w, DEFAULT_ROUND, buf);
+        } else {
+            std::hint::cold_path();
+            decrypt_cbc_inner::<false>(self.cbc_init, w, self.round, buf);
+        }
+    }
+
     /// C `decrypt_multi2`: CBC decrypt `buf` in place.
     ///
     /// The IV is always `init_cbc` and never chains across calls; a partial
@@ -653,12 +630,7 @@ impl Multi2 {
             std::hint::cold_path();
             return Err(Multi2Error::EmptyBuffer);
         }
-        if self.round == DEFAULT_ROUND {
-            decrypt_cbc_inner::<true>(self.cbc_init, w, DEFAULT_ROUND, buf);
-        } else {
-            std::hint::cold_path();
-            decrypt_cbc_inner::<false>(self.cbc_init, w, self.round, buf);
-        }
+        self.decrypt_cbc_with_work_key(w, buf);
         Ok(())
     }
 
@@ -713,7 +685,6 @@ impl Multi2 {
         }
 
         if tsc == 0 {
-            std::hint::cold_path();
             return Ok(TsAction::Unscrambled);
         }
         if afc & 0x01 == 0 {
@@ -723,12 +694,7 @@ impl Multi2 {
         }
 
         let w = self.work_key(ScrambleKey::from_tsc(tsc))?;
-        if self.round == DEFAULT_ROUND {
-            decrypt_cbc_inner::<true>(self.cbc_init, w, DEFAULT_ROUND, &mut pkt[off..]);
-        } else {
-            std::hint::cold_path();
-            decrypt_cbc_inner::<false>(self.cbc_init, w, self.round, &mut pkt[off..]);
-        }
+        self.decrypt_cbc_with_work_key(w, &mut pkt[off..]);
         pkt[3] &= 0x3f;
         Ok(TsAction::Decrypted)
     }
