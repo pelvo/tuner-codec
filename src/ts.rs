@@ -22,6 +22,8 @@ pub enum TransportStreamPacketError {
 }
 
 impl fmt::Display for TransportStreamPacketError {
+    #[cold]
+    #[optimize(size)]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPacketLength(length) => write!(
@@ -90,16 +92,21 @@ impl TransportStreamPacket {
     /// adaptation field control bits are `0`, or
     /// [`TransportStreamPacketError::AdaptationFieldTooLarge`] when the
     /// adaptation field overflows the packet.
+    #[inline]
+    #[optimize(speed)]
     pub fn parse(bytes: &[u8]) -> Result<Self, TransportStreamPacketError> {
         if bytes.len() != Self::BYTE_COUNT {
+            std::hint::cold_path();
             return Err(TransportStreamPacketError::InvalidPacketLength(bytes.len()));
         }
         if bytes[0] != Self::SYNC_BYTE {
+            std::hint::cold_path();
             return Err(TransportStreamPacketError::InvalidSyncByte(bytes[0]));
         }
 
         let adaptation_field_control = (bytes[3] >> 4) & 0x03;
         if adaptation_field_control == 0 {
+            std::hint::cold_path();
             return Err(TransportStreamPacketError::ReservedAdaptationFieldControl);
         }
         let has_adaptation_field = adaptation_field_control & 0x02 != 0;
@@ -107,14 +114,10 @@ impl TransportStreamPacket {
 
         let mut payload_offset = 4usize;
         if has_adaptation_field {
-            let adaptation_field_length = usize::from(bytes[payload_offset]);
-            let next_offset = payload_offset
-                .checked_add(1)
-                .and_then(|offset| offset.checked_add(adaptation_field_length))
-                .ok_or(TransportStreamPacketError::AdaptationFieldTooLarge(
-                    adaptation_field_length,
-                ))?;
-            if next_offset > bytes.len() {
+            let adaptation_field_length = usize::from(bytes[4]);
+            let next_offset = 5 + adaptation_field_length;
+            if next_offset > Self::BYTE_COUNT {
+                std::hint::cold_path();
                 return Err(TransportStreamPacketError::AdaptationFieldTooLarge(
                     adaptation_field_length,
                 ));
@@ -153,6 +156,8 @@ pub enum TransportStreamFramerError {
 }
 
 impl fmt::Display for TransportStreamFramerError {
+    #[cold]
+    #[optimize(size)]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InputTooLarge { maximum, actual } => write!(
@@ -191,12 +196,14 @@ impl TransportStreamFramer {
     ///
     /// Returns [`TransportStreamFramerError::InputTooLarge`] when buffering
     /// `bytes` would exceed [`Self::MAXIMUM_INPUT_BYTE_COUNT`].
+    #[optimize(speed)]
     pub fn append(
         &mut self,
         bytes: &[u8],
     ) -> Result<Vec<TransportStreamPacket>, TransportStreamFramerError> {
         let unread = self.buffered_bytes.len() - self.pos;
         let Some(combined) = unread.checked_add(bytes.len()) else {
+            std::hint::cold_path();
             return Err(TransportStreamFramerError::InputTooLarge {
                 maximum: Self::MAXIMUM_INPUT_BYTE_COUNT,
                 actual: usize::MAX,
@@ -204,10 +211,22 @@ impl TransportStreamFramer {
         };
         if bytes.len() > Self::MAXIMUM_INPUT_BYTE_COUNT || combined > Self::MAXIMUM_INPUT_BYTE_COUNT
         {
+            std::hint::cold_path();
             return Err(TransportStreamFramerError::InputTooLarge {
                 maximum: Self::MAXIMUM_INPUT_BYTE_COUNT,
                 actual: combined,
             });
+        }
+
+        let mut packets = Vec::with_capacity(combined / TransportStreamPacket::BYTE_COUNT);
+        if unread == 0 {
+            let consumed = Self::drain_synchronized_slice(bytes, &mut packets);
+            if consumed < bytes.len() {
+                self.buffered_bytes.clear();
+                self.pos = 0;
+                self.buffered_bytes.extend_from_slice(&bytes[consumed..]);
+            }
+            return Ok(packets);
         }
 
         if self.pos > 0
@@ -217,26 +236,10 @@ impl TransportStreamFramer {
             self.compact();
         }
         self.buffered_bytes.extend_from_slice(bytes);
-        let mut packets = Vec::with_capacity(combined / TransportStreamPacket::BYTE_COUNT);
-        let mut consumed = self.pos;
+        let consumed_rel =
+            Self::drain_synchronized_slice(&self.buffered_bytes[self.pos..], &mut packets);
+        self.pos += consumed_rel;
 
-        while self.buffered_bytes.len() - consumed >= TransportStreamPacket::BYTE_COUNT {
-            let Some(offset) = self.synchronized_packet_offset(consumed) else {
-                consumed = self.possible_packet_prefix_offset(consumed);
-                break;
-            };
-            consumed = offset;
-            if self.buffered_bytes.len() - consumed < TransportStreamPacket::BYTE_COUNT {
-                break;
-            }
-            let end = consumed + TransportStreamPacket::BYTE_COUNT;
-            if let Ok(packet) = TransportStreamPacket::parse(&self.buffered_bytes[consumed..end]) {
-                packets.push(packet);
-            }
-            consumed = end;
-        }
-
-        self.pos = consumed;
         if self.pos == self.buffered_bytes.len() {
             self.buffered_bytes.clear();
             self.pos = 0;
@@ -244,6 +247,34 @@ impl TransportStreamFramer {
             self.compact();
         }
         Ok(packets)
+    }
+
+    #[optimize(speed)]
+    fn drain_synchronized_slice(source: &[u8], packets: &mut Vec<TransportStreamPacket>) -> usize {
+        let mut consumed = 0usize;
+        while source.len() - consumed >= TransportStreamPacket::BYTE_COUNT {
+            let remaining = source.len() - consumed;
+            let aligned = source[consumed] == TransportStreamPacket::SYNC_BYTE
+                && (remaining == TransportStreamPacket::BYTE_COUNT
+                    || source[consumed + TransportStreamPacket::BYTE_COUNT]
+                        == TransportStreamPacket::SYNC_BYTE);
+            if !aligned {
+                std::hint::cold_path();
+                let Some(offset) = Self::find_synchronized_packet_offset(source, consumed) else {
+                    return Self::possible_packet_prefix_offset(source, consumed);
+                };
+                consumed = offset;
+                if source.len() - consumed < TransportStreamPacket::BYTE_COUNT {
+                    break;
+                }
+            }
+            let end = consumed + TransportStreamPacket::BYTE_COUNT;
+            if let Ok(packet) = TransportStreamPacket::parse(&source[consumed..end]) {
+                packets.push(packet);
+            }
+            consumed = end;
+        }
+        consumed
     }
 
     fn compact(&mut self) {
@@ -258,26 +289,35 @@ impl TransportStreamFramer {
         self.pos = 0;
     }
 
-    fn synchronized_packet_offset(&self, start_offset: usize) -> Option<usize> {
-        let buffered = self.buffered_bytes.len();
-        (start_offset..buffered)
-            .filter(|&offset| self.buffered_bytes[offset] == TransportStreamPacket::SYNC_BYTE)
-            .find(|&offset| {
-                let next = offset.checked_add(TransportStreamPacket::BYTE_COUNT);
-                (offset == start_offset
-                    && buffered - start_offset == TransportStreamPacket::BYTE_COUNT)
-                    || next.is_some_and(|next_offset| {
-                        next_offset < buffered
-                            && self.buffered_bytes[next_offset] == TransportStreamPacket::SYNC_BYTE
-                    })
-            })
+    #[cold]
+    #[inline(never)]
+    fn find_synchronized_packet_offset(source: &[u8], start_offset: usize) -> Option<usize> {
+        let mut cursor = start_offset;
+        while let Some(rel) = source[cursor..]
+            .iter()
+            .position(|&byte| byte == TransportStreamPacket::SYNC_BYTE)
+        {
+            let offset = cursor + rel;
+            let next_offset = offset + TransportStreamPacket::BYTE_COUNT;
+            if (offset == start_offset
+                && source.len() - start_offset == TransportStreamPacket::BYTE_COUNT)
+                || (next_offset < source.len()
+                    && source[next_offset] == TransportStreamPacket::SYNC_BYTE)
+            {
+                return Some(offset);
+            }
+            cursor = offset + 1;
+        }
+        None
     }
 
-    fn possible_packet_prefix_offset(&self, start_offset: usize) -> usize {
-        (start_offset..self.buffered_bytes.len())
-            .rev()
-            .find(|&offset| self.buffered_bytes[offset] == TransportStreamPacket::SYNC_BYTE)
-            .unwrap_or(self.buffered_bytes.len())
+    #[cold]
+    #[inline(never)]
+    fn possible_packet_prefix_offset(source: &[u8], start_offset: usize) -> usize {
+        source[start_offset..]
+            .iter()
+            .rposition(|&byte| byte == TransportStreamPacket::SYNC_BYTE)
+            .map_or(source.len(), |rel| start_offset + rel)
     }
 }
 

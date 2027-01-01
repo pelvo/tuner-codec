@@ -108,6 +108,8 @@ pub enum Multi2Error {
 }
 
 impl fmt::Display for Multi2Error {
+    #[cold]
+    #[optimize(size)]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Multi2Error::UnsetScrambleKey => formatter.write_str("scramble key is not set"),
@@ -148,19 +150,20 @@ struct CoreData {
 }
 
 impl CoreData {
-    fn from_be(bytes: [u8; 8]) -> Self {
-        let (halves, _) = bytes.as_chunks::<4>();
+    #[inline]
+    const fn from_be(bytes: [u8; 8]) -> Self {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = bytes;
         CoreData {
-            l: u32::from_be_bytes(halves[0]),
-            r: u32::from_be_bytes(halves[1]),
+            l: u32::from_be_bytes([b0, b1, b2, b3]),
+            r: u32::from_be_bytes([b4, b5, b6, b7]),
         }
     }
 
-    fn to_be(self) -> [u8; 8] {
-        let mut out = [0u8; 8];
-        out[0..4].copy_from_slice(&self.l.to_be_bytes());
-        out[4..8].copy_from_slice(&self.r.to_be_bytes());
-        out
+    #[inline]
+    const fn to_be(self) -> [u8; 8] {
+        let [b0, b1, b2, b3] = self.l.to_be_bytes();
+        let [b4, b5, b6, b7] = self.r.to_be_bytes();
+        [b0, b1, b2, b3, b4, b5, b6, b7]
     }
 }
 
@@ -171,6 +174,14 @@ impl Zeroize for CoreData {
     }
 }
 
+#[repr(align(32))]
+#[derive(Clone, Copy)]
+struct CoreLanes<const N: usize> {
+    l: [u32; N],
+    r: [u32; N],
+}
+
+#[inline]
 fn pi1(src: CoreData) -> CoreData {
     CoreData {
         l: src.l,
@@ -178,6 +189,7 @@ fn pi1(src: CoreData) -> CoreData {
     }
 }
 
+#[inline]
 fn pi2(src: CoreData, a: u32) -> CoreData {
     let t0 = src.r.wrapping_add(a);
     let t1 = t0.rotate_left(1).wrapping_add(t0).wrapping_sub(1);
@@ -188,6 +200,7 @@ fn pi2(src: CoreData, a: u32) -> CoreData {
     }
 }
 
+#[inline]
 fn pi3(src: CoreData, a: u32, b: u32) -> CoreData {
     let t0 = src.l.wrapping_add(a);
     let t1 = t0.rotate_left(2).wrapping_add(t0).wrapping_add(1);
@@ -201,6 +214,7 @@ fn pi3(src: CoreData, a: u32, b: u32) -> CoreData {
     }
 }
 
+#[inline]
 fn pi4(src: CoreData, a: u32) -> CoreData {
     let t0 = src.r.wrapping_add(a);
     let t1 = t0.rotate_left(2).wrapping_add(t0).wrapping_add(1);
@@ -208,6 +222,24 @@ fn pi4(src: CoreData, a: u32) -> CoreData {
         l: src.l ^ t1,
         r: src.r,
     }
+}
+
+#[optimize(speed)]
+#[inline]
+fn core_encrypt_round(d: CoreData, w: &[u32; 8]) -> CoreData {
+    let d = pi2(pi1(d), w[0]);
+    let d = pi4(pi3(d, w[1], w[2]), w[3]);
+    let d = pi2(pi1(d), w[4]);
+    pi4(pi3(d, w[5], w[6]), w[7])
+}
+
+#[optimize(speed)]
+#[inline]
+fn core_decrypt_round(d: CoreData, w: &[u32; 8]) -> CoreData {
+    let d = pi3(pi4(d, w[7]), w[5], w[6]);
+    let d = pi1(pi2(d, w[4]));
+    let d = pi3(pi4(d, w[3]), w[1], w[2]);
+    pi1(pi2(d, w[0]))
 }
 
 /// C `core_schedule`: expand a 64-bit data key against the 256-bit system key
@@ -226,27 +258,205 @@ fn core_schedule(sys: &[u32; 8], dkey: CoreData) -> [u32; 8] {
 }
 
 /// C `core_encrypt` (one 8-byte block, no CBC).
-fn core_encrypt(src: CoreData, w: &[u32; 8], round: u32) -> CoreData {
-    let mut d = src;
+#[optimize(speed)]
+#[inline]
+fn core_encrypt(mut d: CoreData, w: &[u32; 8], round: u32) -> CoreData {
+    if round == DEFAULT_ROUND {
+        d = core_encrypt_round(d, w);
+        d = core_encrypt_round(d, w);
+        d = core_encrypt_round(d, w);
+        d = core_encrypt_round(d, w);
+        return d;
+    }
+    std::hint::cold_path();
     for _ in 0..round {
-        d = pi2(pi1(d), w[0]);
-        d = pi4(pi3(d, w[1], w[2]), w[3]);
-        d = pi2(pi1(d), w[4]);
-        d = pi4(pi3(d, w[5], w[6]), w[7]);
+        d = core_encrypt_round(d, w);
     }
     d
 }
 
 /// C `core_decrypt` (inverse round: π4⁻¹=π4 keyed tail, i.e. the C order).
-fn core_decrypt(src: CoreData, w: &[u32; 8], round: u32) -> CoreData {
-    let mut d = src;
+#[optimize(speed)]
+#[inline]
+fn core_decrypt(mut d: CoreData, w: &[u32; 8], round: u32) -> CoreData {
+    if round == DEFAULT_ROUND {
+        d = core_decrypt_round(d, w);
+        d = core_decrypt_round(d, w);
+        d = core_decrypt_round(d, w);
+        d = core_decrypt_round(d, w);
+        return d;
+    }
+    std::hint::cold_path();
     for _ in 0..round {
-        d = pi3(pi4(d, w[7]), w[5], w[6]);
-        d = pi1(pi2(d, w[4]));
-        d = pi3(pi4(d, w[3]), w[1], w[2]);
-        d = pi1(pi2(d, w[0]));
+        d = core_decrypt_round(d, w);
     }
     d
+}
+
+#[optimize(speed)]
+#[inline(never)]
+fn core_decrypt_lanes_4rounds<const N: usize>(d: &mut CoreLanes<N>, w: &[u32; 8]) {
+    for i in 0..N {
+        let mut blk = CoreData {
+            l: d.l[i],
+            r: d.r[i],
+        };
+        blk = core_decrypt_round(blk, w);
+        blk = core_decrypt_round(blk, w);
+        blk = core_decrypt_round(blk, w);
+        blk = core_decrypt_round(blk, w);
+        d.l[i] = blk.l;
+        d.r[i] = blk.r;
+    }
+}
+
+#[optimize(speed)]
+#[inline(never)]
+fn core_decrypt_lanes_nrounds<const N: usize>(d: &mut CoreLanes<N>, w: &[u32; 8], round: u32) {
+    for _ in 0..round {
+        for i in 0..N {
+            let blk = core_decrypt_round(
+                CoreData {
+                    l: d.l[i],
+                    r: d.r[i],
+                },
+                w,
+            );
+            d.l[i] = blk.l;
+            d.r[i] = blk.r;
+        }
+    }
+}
+
+#[optimize(speed)]
+#[inline]
+fn core_decrypt_lanes<const N: usize, const DEFAULT_ROUNDS: bool>(
+    d: &mut CoreLanes<N>,
+    w: &[u32; 8],
+    round: u32,
+) {
+    if DEFAULT_ROUNDS {
+        core_decrypt_lanes_4rounds(d, w);
+    } else {
+        core_decrypt_lanes_nrounds(d, w, round);
+    }
+}
+
+#[optimize(speed)]
+#[inline]
+fn decrypt_cbc_wide<const N: usize, const DEFAULT_ROUNDS: bool>(
+    cbc: &mut CoreData,
+    w: &[u32; 8],
+    round: u32,
+    groups: &mut [[[u8; 8]; N]],
+) {
+    for group in groups {
+        let mut src = CoreLanes {
+            l: [0u32; N],
+            r: [0u32; N],
+        };
+        for i in 0..N {
+            let block = CoreData::from_be(group[i]);
+            src.l[i] = block.l;
+            src.r[i] = block.r;
+        }
+        let mut dst = src;
+        core_decrypt_lanes::<N, DEFAULT_ROUNDS>(&mut dst, w, round);
+        dst.l[0] ^= cbc.l;
+        dst.r[0] ^= cbc.r;
+        for i in 1..N {
+            dst.l[i] ^= src.l[i - 1];
+            dst.r[i] ^= src.r[i - 1];
+        }
+        *cbc = CoreData {
+            l: src.l[N - 1],
+            r: src.r[N - 1],
+        };
+        for i in 0..N {
+            group[i] = CoreData {
+                l: dst.l[i],
+                r: dst.r[i],
+            }
+            .to_be();
+        }
+    }
+}
+
+#[optimize(speed)]
+#[inline]
+fn decrypt_cbc_partial<const N: usize, const DEFAULT_ROUNDS: bool>(
+    cbc: &mut CoreData,
+    w: &[u32; 8],
+    round: u32,
+    blocks: &mut [[u8; 8]],
+) {
+    let count = blocks.len().min(N);
+    let mut src = CoreLanes {
+        l: [0u32; N],
+        r: [0u32; N],
+    };
+    for ((l, r), blk) in src.l.iter_mut().zip(&mut src.r).zip(&blocks[..count]) {
+        let block = CoreData::from_be(*blk);
+        *l = block.l;
+        *r = block.r;
+    }
+    let mut dst = src;
+    core_decrypt_lanes::<N, DEFAULT_ROUNDS>(&mut dst, w, round);
+    dst.l[0] ^= cbc.l;
+    dst.r[0] ^= cbc.r;
+    for i in 1..count {
+        dst.l[i] ^= src.l[i - 1];
+        dst.r[i] ^= src.r[i - 1];
+    }
+    *cbc = CoreData {
+        l: src.l[count - 1],
+        r: src.r[count - 1],
+    };
+    for ((l, r), blk) in dst.l.iter().zip(&dst.r).zip(&mut blocks[..count]) {
+        *blk = CoreData { l: *l, r: *r }.to_be();
+    }
+}
+
+#[optimize(speed)]
+fn decrypt_cbc_inner<const DEFAULT_ROUNDS: bool>(
+    init_cbc: CoreData,
+    w: &[u32; 8],
+    round: u32,
+    buf: &mut [u8],
+) {
+    let mut cbc = init_cbc;
+    let (blocks, tail) = buf.as_chunks_mut::<8>();
+    let (groups8, rem) = blocks.as_chunks_mut::<8>();
+    decrypt_cbc_wide::<8, DEFAULT_ROUNDS>(&mut cbc, w, round, groups8);
+
+    match rem.len() {
+        0 => {}
+        1 => {
+            let src = CoreData::from_be(rem[0]);
+            let mut dst = if DEFAULT_ROUNDS {
+                core_decrypt(src, w, DEFAULT_ROUND)
+            } else {
+                core_decrypt(src, w, round)
+            };
+            dst.l ^= cbc.l;
+            dst.r ^= cbc.r;
+            cbc = src;
+            rem[0] = dst.to_be();
+        }
+        2..=4 => decrypt_cbc_partial::<4, DEFAULT_ROUNDS>(&mut cbc, w, round, rem),
+        _ => decrypt_cbc_partial::<8, DEFAULT_ROUNDS>(&mut cbc, w, round, rem),
+    }
+
+    if !tail.is_empty() {
+        let ks = if DEFAULT_ROUNDS {
+            core_encrypt(cbc, w, DEFAULT_ROUND).to_be()
+        } else {
+            core_encrypt(cbc, w, round).to_be()
+        };
+        for (b, k) in tail.iter_mut().zip(ks.iter()) {
+            *b ^= k;
+        }
+    }
 }
 
 /// MULTI2 cipher context — the Rust analogue of C's `MULTI2` +
@@ -357,8 +567,10 @@ impl Multi2 {
         self.scramble_key_set = false;
     }
 
+    #[inline]
     fn work_key(&self, key: ScrambleKey) -> Result<&[u32; 8], Multi2Error> {
         if !self.scramble_key_set {
+            std::hint::cold_path();
             return Err(Multi2Error::UnsetScrambleKey);
         }
         Ok(match key {
@@ -373,6 +585,7 @@ impl Multi2 {
     /// # Errors
     ///
     /// Returns [`Multi2Error::UnsetScrambleKey`] when no scramble key is installed.
+    #[optimize(speed)]
     pub fn encrypt_block(&self, key: ScrambleKey, block: &[u8; 8]) -> Result<[u8; 8], Multi2Error> {
         let w = self.work_key(key)?;
         Ok(core_encrypt(CoreData::from_be(*block), w, self.round).to_be())
@@ -383,6 +596,7 @@ impl Multi2 {
     /// # Errors
     ///
     /// Returns [`Multi2Error::UnsetScrambleKey`] when no scramble key is installed.
+    #[optimize(speed)]
     pub fn decrypt_block(&self, key: ScrambleKey, block: &[u8; 8]) -> Result<[u8; 8], Multi2Error> {
         let w = self.work_key(key)?;
         Ok(core_decrypt(CoreData::from_be(*block), w, self.round).to_be())
@@ -398,9 +612,11 @@ impl Multi2 {
     ///
     /// Returns [`Multi2Error::UnsetScrambleKey`] when no scramble key is
     /// installed, or [`Multi2Error::EmptyBuffer`] when `buf` is empty.
+    #[optimize(speed)]
     pub fn encrypt_cbc(&self, key: ScrambleKey, buf: &mut [u8]) -> Result<(), Multi2Error> {
         let w = self.work_key(key)?;
         if buf.is_empty() {
+            std::hint::cold_path();
             return Err(Multi2Error::EmptyBuffer);
         }
         let mut chain = self.cbc_init;
@@ -410,7 +626,7 @@ impl Multi2 {
             src.l ^= chain.l;
             src.r ^= chain.r;
             chain = core_encrypt(src, w, self.round);
-            blk.copy_from_slice(&chain.to_be());
+            *blk = chain.to_be();
         }
         if !tail.is_empty() {
             let ks = core_encrypt(chain, w, self.round).to_be();
@@ -430,26 +646,18 @@ impl Multi2 {
     ///
     /// Returns [`Multi2Error::UnsetScrambleKey`] when no scramble key is
     /// installed, or [`Multi2Error::EmptyBuffer`] when `buf` is empty.
+    #[optimize(speed)]
     pub fn decrypt_cbc(&self, key: ScrambleKey, buf: &mut [u8]) -> Result<(), Multi2Error> {
         let w = self.work_key(key)?;
         if buf.is_empty() {
+            std::hint::cold_path();
             return Err(Multi2Error::EmptyBuffer);
         }
-        let mut cbc = self.cbc_init;
-        let (blocks, tail) = buf.as_chunks_mut::<8>();
-        for blk in blocks {
-            let src = CoreData::from_be(*blk);
-            let mut dst = core_decrypt(src, w, self.round);
-            dst.l ^= cbc.l;
-            dst.r ^= cbc.r;
-            cbc = src;
-            blk.copy_from_slice(&dst.to_be());
-        }
-        if !tail.is_empty() {
-            let ks = core_encrypt(cbc, w, self.round).to_be();
-            for (b, k) in tail.iter_mut().zip(ks.iter()) {
-                *b ^= k;
-            }
+        if self.round == DEFAULT_ROUND {
+            decrypt_cbc_inner::<true>(self.cbc_init, w, DEFAULT_ROUND, buf);
+        } else {
+            std::hint::cold_path();
+            decrypt_cbc_inner::<false>(self.cbc_init, w, self.round, buf);
         }
         Ok(())
     }
@@ -481,6 +689,7 @@ impl Multi2 {
     ///
     /// Returns [`Multi2Error::UnsetScrambleKey`] when a scrambled packet with a
     /// payload is encountered before [`Self::set_scramble_key`].
+    #[optimize(speed)]
     pub fn descramble_ts_packet(
         &self,
         pkt: &mut [u8; TS_PACKET_LEN],
@@ -490,6 +699,7 @@ impl Multi2 {
         let afc = (pkt[3] >> 4) & 0x03;
 
         if tei != 0 {
+            std::hint::cold_path();
             return Ok(TsAction::TransportError);
         }
 
@@ -497,19 +707,28 @@ impl Multi2 {
         if afc & 0x02 != 0 {
             off += usize::from(pkt[4]) + 1;
             if off > TS_PACKET_LEN || (off == TS_PACKET_LEN && afc & 0x01 != 0) {
+                std::hint::cold_path();
                 return Ok(TsAction::Broken);
             }
         }
 
         if tsc == 0 {
+            std::hint::cold_path();
             return Ok(TsAction::Unscrambled);
         }
         if afc & 0x01 == 0 {
+            std::hint::cold_path();
             pkt[3] &= 0x3f;
             return Ok(TsAction::NoPayload);
         }
 
-        self.decrypt_cbc(ScrambleKey::from_tsc(tsc), &mut pkt[off..])?;
+        let w = self.work_key(ScrambleKey::from_tsc(tsc))?;
+        if self.round == DEFAULT_ROUND {
+            decrypt_cbc_inner::<true>(self.cbc_init, w, DEFAULT_ROUND, &mut pkt[off..]);
+        } else {
+            std::hint::cold_path();
+            decrypt_cbc_inner::<false>(self.cbc_init, w, self.round, &mut pkt[off..]);
+        }
         pkt[3] &= 0x3f;
         Ok(TsAction::Decrypted)
     }
@@ -527,11 +746,13 @@ impl Multi2 {
     /// Returns [`Multi2Error::EmptyBuffer`] when `packets` is empty, or
     /// [`Multi2Error::UnsetScrambleKey`] when a scrambled payload packet is
     /// reached before a scramble key is set.
+    #[optimize(speed)]
     pub fn descramble_ts_packets(
         &self,
         packets: &mut [u8],
     ) -> Result<DescrambleDispositionCounts, Multi2Error> {
         if packets.is_empty() {
+            std::hint::cold_path();
             return Err(Multi2Error::EmptyBuffer);
         }
 
@@ -1125,5 +1346,43 @@ mod tests {
         let action = m2.descramble_ts_packet(&mut pkt).unwrap();
         assert_eq!(action, TsAction::TransportError);
         assert_eq!(pkt, orig);
+    }
+
+    #[test]
+    fn multiblock_cbc_decrypt_matches_scalar_reference_for_all_ts_payload_lengths() {
+        fn scalar_reference_decrypt(cipher: &Multi2, key: ScrambleKey, buf: &mut [u8]) {
+            let w = cipher.work_key(key).expect("key set");
+            let mut cbc = cipher.cbc_init;
+            let (blocks, tail) = buf.as_chunks_mut::<8>();
+            for blk in blocks {
+                let src = CoreData::from_be(*blk);
+                let mut dst = core_decrypt(src, w, cipher.round);
+                dst.l ^= cbc.l;
+                dst.r ^= cbc.r;
+                cbc = src;
+                *blk = dst.to_be();
+            }
+            if !tail.is_empty() {
+                let ks = core_encrypt(cbc, w, cipher.round).to_be();
+                for (b, k) in tail.iter_mut().zip(ks.iter()) {
+                    *b ^= k;
+                }
+            }
+        }
+
+        for round in [1, 2, DEFAULT_ROUND, 8] {
+            let mut cipher = cipher_setup_b();
+            cipher.set_round(round);
+            for len in 1..=184usize {
+                let input = oracle_input(len);
+                for key in [ScrambleKey::Odd, ScrambleKey::Even] {
+                    let mut actual = input.clone();
+                    let mut expected = input.clone();
+                    cipher.decrypt_cbc(key, &mut actual).expect("decrypt");
+                    scalar_reference_decrypt(&cipher, key, &mut expected);
+                    assert_eq!(actual, expected, "round={round} len={len} key={key:?}");
+                }
+            }
+        }
     }
 }
