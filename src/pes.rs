@@ -291,6 +291,20 @@ pub struct TransportStreamPacketView<'a> {
     pub payload: &'a [u8],
 }
 
+impl<'a> From<&'a TransportStreamPacket> for TransportStreamPacketView<'a> {
+    fn from(packet: &'a TransportStreamPacket) -> Self {
+        Self {
+            transport_error_indicator: packet.transport_error_indicator,
+            payload_unit_start_indicator: packet.payload_unit_start_indicator,
+            packet_identifier: packet.packet_identifier,
+            scrambling_control: packet.scrambling_control,
+            continuity_counter: packet.continuity_counter,
+            has_payload: packet.has_payload,
+            payload: &packet.payload,
+        }
+    }
+}
+
 /// Parses the borrowed fields PES routing needs without allocating a payload
 /// vector or constructing an owned [`TransportStreamPacket`].
 #[must_use]
@@ -516,15 +530,7 @@ impl PacketizedElementaryStreamAssembler {
         &mut self,
         packet: &TransportStreamPacket,
     ) -> PesResult<Vec<PacketizedElementaryStream>> {
-        self.append_view(TransportStreamPacketView {
-            transport_error_indicator: packet.transport_error_indicator,
-            payload_unit_start_indicator: packet.payload_unit_start_indicator,
-            packet_identifier: packet.packet_identifier,
-            scrambling_control: packet.scrambling_control,
-            continuity_counter: packet.continuity_counter,
-            has_payload: packet.has_payload,
-            payload: &packet.payload,
-        })
+        self.append_view(TransportStreamPacketView::from(packet))
     }
 
     /// Finishes the PES currently buffered from the bytes received so far.
@@ -549,7 +555,19 @@ impl PacketizedElementaryStreamAssembler {
         outcome
     }
 
-    fn append_view(
+    /// Feeds one borrowed transport-packet view without allocating a payload
+    /// vector.
+    ///
+    /// Packets for another PID return an empty vector without touching
+    /// assembler state. Any error resets the assembler before it is propagated
+    /// to the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PacketizedElementaryStreamError`] when the packet carries a
+    /// transport error or scrambling bits, exceeds the configured PES size cap,
+    /// or fails PES header/timestamp parsing.
+    pub fn append_view(
         &mut self,
         packet: TransportStreamPacketView<'_>,
     ) -> PesResult<Vec<PacketizedElementaryStream>> {
@@ -771,15 +789,7 @@ impl PesDemux {
         &mut self,
         packet: &TransportStreamPacket,
     ) -> PesResult<Vec<PacketizedElementaryStream>> {
-        self.route(TransportStreamPacketView {
-            transport_error_indicator: packet.transport_error_indicator,
-            payload_unit_start_indicator: packet.payload_unit_start_indicator,
-            packet_identifier: packet.packet_identifier,
-            scrambling_control: packet.scrambling_control,
-            continuity_counter: packet.continuity_counter,
-            has_payload: packet.has_payload,
-            payload: &packet.payload,
-        })
+        self.route(TransportStreamPacketView::from(packet))
     }
 
     fn route(
