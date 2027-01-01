@@ -16,6 +16,8 @@ pub enum JapaneseTerrestrialChannelError {
 }
 
 impl fmt::Display for JapaneseTerrestrialChannelError {
+    #[cold]
+    #[optimize(size)]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedPhysicalChannel(channel) => {
@@ -41,6 +43,7 @@ impl std::error::Error for JapaneseTerrestrialChannelError {}
 /// concrete device crate's frequency conversion (its own `freq_khz`) for the
 /// tuner's PLL range.
 #[must_use]
+#[inline]
 pub const fn uhf_centre_frequency_hz(physical_channel: u32) -> u32 {
     473_142_857_u32.saturating_add(
         physical_channel
@@ -51,6 +54,7 @@ pub const fn uhf_centre_frequency_hz(physical_channel: u32) -> u32 {
 
 /// The same value in kHz, rounded — what a tuner PLL takes.
 #[must_use]
+#[inline]
 pub const fn uhf_centre_frequency_khz(physical_channel: u32) -> u32 {
     uhf_centre_frequency_hz(physical_channel).div_ceil(1_000)
 }
@@ -75,6 +79,7 @@ impl JapaneseTerrestrialChannel {
     /// Returns [`JapaneseTerrestrialChannelError::UnsupportedPhysicalChannel`]
     /// when `physical_channel` is outside
     /// [`Self::FIRST_PHYSICAL_CHANNEL`]..=[`Self::LAST_PHYSICAL_CHANNEL`].
+    #[inline]
     pub const fn new(physical_channel: i32) -> Result<Self, JapaneseTerrestrialChannelError> {
         if physical_channel < Self::FIRST_PHYSICAL_CHANNEL
             || physical_channel > Self::LAST_PHYSICAL_CHANNEL
@@ -88,12 +93,14 @@ impl JapaneseTerrestrialChannel {
 
     /// Returns the validated physical channel number (`13..=52`).
     #[must_use]
+    #[inline]
     pub const fn physical_channel(&self) -> i32 {
         self.physical_channel
     }
 
     /// Returns the channel's published centre frequency in Hz.
     #[must_use]
+    #[inline]
     pub const fn frequency_hz(&self) -> u32 {
         uhf_centre_frequency_hz(self.physical_channel.cast_unsigned())
     }

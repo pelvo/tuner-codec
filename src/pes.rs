@@ -47,7 +47,8 @@ const PTS_HALF_RANGE: u64 = 1 << 32;
 /// negative step. This is the single wrap rule shared by timestamp unwrapping
 /// and presentation-clock projection.
 #[must_use]
-pub fn signed_pts_delta(current: u64, previous: u64) -> i64 {
+#[inline]
+pub const fn signed_pts_delta(current: u64, previous: u64) -> i64 {
     let forward = current.wrapping_sub(previous) & (PTS_MODULUS - 1);
     let forward_signed = forward.cast_signed();
     let modulus_signed = PTS_MODULUS.cast_signed();
@@ -68,6 +69,8 @@ pub fn signed_pts_delta(current: u64, previous: u64) -> i64 {
 ///
 /// Panics if `bytes.len() < 5`.
 #[must_use]
+#[inline]
+#[optimize(speed)]
 pub fn pts_ticks(bytes: &[u8]) -> u64 {
     debug_assert!(bytes.len() >= TIMESTAMP_BYTE_COUNT);
     (u64::from((bytes[0] >> 1) & 0x07) << 30)
@@ -83,6 +86,7 @@ pub fn pts_ticks(bytes: &[u8]) -> u64 {
 /// do not grow a second copy of the wire layout merely to construct a PES in a
 /// test.
 #[must_use]
+#[inline]
 pub fn pts_field(ticks: u64) -> [u8; TIMESTAMP_BYTE_COUNT] {
     let ticks = ticks & (PTS_MODULUS - 1);
     [
@@ -96,6 +100,7 @@ pub fn pts_field(ticks: u64) -> [u8; TIMESTAMP_BYTE_COUNT] {
 
 /// Converts 90 kHz ticks to milliseconds.
 #[must_use]
+#[inline]
 pub const fn ticks_to_ms(ticks: u64) -> u64 {
     ticks / 90
 }
@@ -107,6 +112,7 @@ pub const fn ticks_to_ms(ticks: u64) -> u64 {
 /// counts, saturating at [`u64::MAX`] only if the microsecond result exceeds
 /// `u64`.
 #[must_use]
+#[inline]
 pub fn ticks_to_us(ticks: u64) -> u64 {
     u64::try_from(u128::from(ticks) * 100 / 9).unwrap_or(u64::MAX)
 }
@@ -117,6 +123,7 @@ pub fn ticks_to_us(ticks: u64) -> u64 {
 ///
 /// Panics if `bytes.len() < 5`.
 #[must_use]
+#[inline]
 pub fn pts_to_ms(bytes: &[u8]) -> u64 {
     ticks_to_ms(pts_ticks(bytes))
 }
@@ -127,6 +134,7 @@ pub fn pts_to_ms(bytes: &[u8]) -> u64 {
 ///
 /// Panics if `bytes.len() < 5`.
 #[must_use]
+#[inline]
 pub fn pts_to_us(bytes: &[u8]) -> u64 {
     ticks_to_us(pts_ticks(bytes))
 }
@@ -241,6 +249,8 @@ pub enum PacketizedElementaryStreamError {
 }
 
 impl fmt::Display for PacketizedElementaryStreamError {
+    #[cold]
+    #[optimize(size)]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TransportError { packet_identifier } => write!(
@@ -308,24 +318,27 @@ impl<'a> From<&'a TransportStreamPacket> for TransportStreamPacketView<'a> {
 /// Parses the borrowed fields PES routing needs without allocating a payload
 /// vector or constructing an owned [`TransportStreamPacket`].
 #[must_use]
+#[inline]
+#[optimize(speed)]
 pub fn transport_stream_packet_view(packet: &[u8]) -> Option<TransportStreamPacketView<'_>> {
     if packet.len() != TransportStreamPacket::BYTE_COUNT
         || packet[0] != TransportStreamPacket::SYNC_BYTE
     {
+        std::hint::cold_path();
         return None;
     }
     let adaptation_field_control = (packet[3] >> 4) & 0x03;
     if adaptation_field_control == 0 {
+        std::hint::cold_path();
         return None;
     }
     let has_adaptation_field = adaptation_field_control & 0x02 != 0;
     let has_payload = adaptation_field_control & 0x01 != 0;
     let mut payload_offset = 4usize;
     if has_adaptation_field {
-        payload_offset = payload_offset
-            .checked_add(1)
-            .and_then(|offset| offset.checked_add(usize::from(packet[4])))?;
-        if payload_offset > packet.len() {
+        payload_offset = 5 + usize::from(packet[4]);
+        if payload_offset > TransportStreamPacket::BYTE_COUNT {
+            std::hint::cold_path();
             return None;
         }
     }
@@ -394,8 +407,10 @@ pub struct PacketizedElementaryStreamView<'a> {
 ///
 /// Returns [`PacketizedElementaryStreamError::InvalidStartCodePrefix`] when
 /// `bytes` is shorter than 4 bytes or does not begin with `[0x00, 0x00, 0x01]`.
+#[inline]
 pub fn packetized_elementary_stream_identifier(bytes: &[u8]) -> PesResult<u8> {
     if bytes.len() < 4 || bytes[..3] != [0x00, 0x00, 0x01] {
+        std::hint::cold_path();
         return Err(PacketizedElementaryStreamError::InvalidStartCodePrefix);
     }
     Ok(bytes[3])
@@ -411,21 +426,21 @@ pub fn packetized_elementary_stream_identifier(bytes: &[u8]) -> PesResult<u8> {
 /// is truncated or malformed, or
 /// [`PacketizedElementaryStreamError::InvalidTimestamp`] when a PTS/DTS field
 /// fails marker or prefix validation.
+#[optimize(speed)]
 pub fn parse_packetized_elementary_stream(
     bytes: &[u8],
 ) -> PesResult<PacketizedElementaryStreamView<'_>> {
     let stream_identifier = packetized_elementary_stream_identifier(bytes)?;
     if bytes.len() < 6 {
+        std::hint::cold_path();
         return Err(PacketizedElementaryStreamError::InvalidOptionalHeader);
     }
 
-    let declared_packet_length = (usize::from(bytes[4]) << 8) | usize::from(bytes[5]);
+    let declared_packet_length = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
     let packet_end = if declared_packet_length == 0 {
         bytes.len()
     } else {
-        6usize
-            .checked_add(declared_packet_length)
-            .map_or(bytes.len(), |end| end.min(bytes.len()))
+        (6 + declared_packet_length).min(bytes.len())
     };
 
     if stream_identifier == 0xBF {
@@ -438,13 +453,13 @@ pub fn parse_packetized_elementary_stream(
     }
 
     if bytes.len() < 9 || bytes[6] & 0xC0 != 0x80 {
+        std::hint::cold_path();
         return Err(PacketizedElementaryStreamError::InvalidOptionalHeader);
     }
     let optional_header_byte_count = usize::from(bytes[8]);
-    let payload_offset = 9usize
-        .checked_add(optional_header_byte_count)
-        .ok_or(PacketizedElementaryStreamError::InvalidOptionalHeader)?;
+    let payload_offset = 9 + optional_header_byte_count;
     if payload_offset > packet_end {
+        std::hint::cold_path();
         return Err(PacketizedElementaryStreamError::InvalidOptionalHeader);
     }
 
@@ -453,12 +468,14 @@ pub fn parse_packetized_elementary_stream(
         0 => (None, None),
         2 => {
             if optional_header_byte_count < 5 {
+                std::hint::cold_path();
                 return Err(PacketizedElementaryStreamError::InvalidOptionalHeader);
             }
             (Some(parse_timestamp(&bytes[9..14], 2)?), None)
         }
         3 => {
             if optional_header_byte_count < 10 {
+                std::hint::cold_path();
                 return Err(PacketizedElementaryStreamError::InvalidOptionalHeader);
             }
             (
@@ -466,7 +483,10 @@ pub fn parse_packetized_elementary_stream(
                 Some(parse_timestamp(&bytes[14..19], 1)?),
             )
         }
-        _ => return Err(PacketizedElementaryStreamError::InvalidOptionalHeader),
+        _ => {
+            std::hint::cold_path();
+            return Err(PacketizedElementaryStreamError::InvalidOptionalHeader);
+        }
     };
 
     Ok(PacketizedElementaryStreamView {
@@ -571,76 +591,138 @@ impl PacketizedElementaryStreamAssembler {
         &mut self,
         packet: TransportStreamPacketView<'_>,
     ) -> PesResult<Vec<PacketizedElementaryStream>> {
+        let mut completed = Vec::new();
+        self.append_view_with(packet, |stream| {
+            if completed.is_empty() {
+                completed.reserve_exact(1);
+            }
+            completed.push(stream);
+        })?;
+        Ok(completed)
+    }
+
+    /// Feeds one borrowed transport-packet view and delivers each completed PES
+    /// to `on_pes` without allocating an outer result vector.
+    ///
+    /// Packets for another PID are ignored without touching assembler state.
+    /// Any error resets the assembler before it is propagated to the caller and
+    /// does not invoke `on_pes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PacketizedElementaryStreamError`] when the packet carries a
+    /// transport error or scrambling bits, exceeds the configured PES size cap,
+    /// or fails PES header/timestamp parsing.
+    #[optimize(speed)]
+    pub fn append_view_with(
+        &mut self,
+        packet: TransportStreamPacketView<'_>,
+        mut on_pes: impl FnMut(PacketizedElementaryStream),
+    ) -> Result<(), PacketizedElementaryStreamError> {
         if packet.packet_identifier != self.packet_identifier {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let outcome = self.append_validated(packet);
+        let outcome = self.append_validated_with(packet, &mut on_pes);
         if outcome.is_err() {
             self.reset();
         }
         outcome
     }
 
-    fn append_validated(
+    #[optimize(speed)]
+    fn append_validated_with(
         &mut self,
         packet: TransportStreamPacketView<'_>,
-    ) -> PesResult<Vec<PacketizedElementaryStream>> {
+        mut on_pes: impl FnMut(PacketizedElementaryStream),
+    ) -> PesResult<()> {
         if packet.transport_error_indicator {
+            std::hint::cold_path();
             return Err(PacketizedElementaryStreamError::TransportError {
                 packet_identifier: self.packet_identifier,
             });
         }
         if packet.scrambling_control != 0 {
+            std::hint::cold_path();
             return Err(PacketizedElementaryStreamError::ScrambledPacket {
                 packet_identifier: self.packet_identifier,
             });
         }
         if !packet.has_payload {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         if let Some(last) = self.last_continuity_counter {
             if packet.continuity_counter == last {
-                return Ok(Vec::new());
+                return Ok(());
             }
             if packet.continuity_counter != (last + 1) & 0x0F {
+                std::hint::cold_path();
                 self.continuity_drop_count += 1;
                 self.buffered_bytes.clear();
                 if !packet.payload_unit_start_indicator {
                     self.last_continuity_counter = Some(packet.continuity_counter);
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
             }
         }
         self.last_continuity_counter = Some(packet.continuity_counter);
 
-        let mut completed = Vec::new();
         if packet.payload_unit_start_indicator {
-            if let Some(finished) = self.complete_buffered_packet(true)? {
-                completed.push(finished);
-            }
+            let prior = self.complete_buffered_packet(true)?;
             self.buffered_bytes.clear();
-        } else if self.buffered_bytes.is_empty() {
-            return Ok(completed);
+
+            if packet.payload.len() > self.maximum_packet_byte_count {
+                std::hint::cold_path();
+                return Err(PacketizedElementaryStreamError::PacketTooLarge {
+                    maximum: self.maximum_packet_byte_count,
+                    actual: packet.payload.len(),
+                });
+            }
+            Self::validate_start_code_prefix_slice(packet.payload)?;
+            if packet.payload.len() >= 6 {
+                let declared =
+                    usize::from(u16::from_be_bytes([packet.payload[4], packet.payload[5]]));
+                if declared != 0 {
+                    let total = 6 + declared;
+                    if packet.payload.len() >= total {
+                        let finished = self.parse_packet(&packet.payload[..total])?;
+                        if let Some(prior) = prior {
+                            on_pes(prior);
+                        }
+                        on_pes(finished);
+                        return Ok(());
+                    }
+                }
+            }
+            self.buffered_bytes.extend_from_slice(packet.payload);
+            if let Some(prior) = prior {
+                on_pes(prior);
+            }
+            return Ok(());
+        }
+        if self.buffered_bytes.is_empty() {
+            return Ok(());
         }
 
         self.append_bounded(packet.payload)?;
-        self.validate_start_code_prefix()?;
+        Self::validate_start_code_prefix_slice(&self.buffered_bytes)?;
         if let Some(finished) = self.complete_buffered_packet(false)? {
-            completed.push(finished);
             self.buffered_bytes.clear();
+            on_pes(finished);
         }
-        Ok(completed)
+        Ok(())
     }
 
     fn append_bounded(&mut self, bytes: &[u8]) -> PesResult<()> {
         let Some(actual) = self.buffered_bytes.len().checked_add(bytes.len()) else {
+            std::hint::cold_path();
             return Err(PacketizedElementaryStreamError::PacketTooLarge {
                 maximum: self.maximum_packet_byte_count,
                 actual: usize::MAX,
             });
         };
         if bytes.len() > self.maximum_packet_byte_count || actual > self.maximum_packet_byte_count {
+            std::hint::cold_path();
             return Err(PacketizedElementaryStreamError::PacketTooLarge {
                 maximum: self.maximum_packet_byte_count,
                 actual,
@@ -652,12 +734,13 @@ impl PacketizedElementaryStreamAssembler {
 
     /// Rejects a buffer as soon as it cannot become a `00 00 01` start code,
     /// without waiting for all three bytes to arrive.
-    fn validate_start_code_prefix(&self) -> PesResult<()> {
-        let buffered = &self.buffered_bytes;
+    #[inline]
+    fn validate_start_code_prefix_slice(buffered: &[u8]) -> PesResult<()> {
         let invalid = (!buffered.is_empty() && buffered[0] != 0)
             || (buffered.len() >= 2 && buffered[1] != 0)
             || (buffered.len() >= 3 && buffered[2] != 1);
         if invalid {
+            std::hint::cold_path();
             return Err(PacketizedElementaryStreamError::InvalidStartCodePrefix);
         }
         Ok(())
@@ -671,8 +754,10 @@ impl PacketizedElementaryStreamAssembler {
             return Ok(None);
         }
 
-        let declared_packet_length =
-            (usize::from(self.buffered_bytes[4]) << 8) | usize::from(self.buffered_bytes[5]);
+        let declared_packet_length = usize::from(u16::from_be_bytes([
+            self.buffered_bytes[4],
+            self.buffered_bytes[5],
+        ]));
         if declared_packet_length == 0 {
             if !allowing_unbounded_length {
                 return Ok(None);
@@ -680,9 +765,7 @@ impl PacketizedElementaryStreamAssembler {
             return self.parse_packet(&self.buffered_bytes).map(Some);
         }
 
-        let Some(total_packet_byte_count) = 6usize.checked_add(declared_packet_length) else {
-            return Ok(None);
-        };
+        let total_packet_byte_count = 6 + declared_packet_length;
         if self.buffered_bytes.len() < total_packet_byte_count {
             return Ok(None);
         }
@@ -708,6 +791,12 @@ impl PacketizedElementaryStreamAssembler {
     }
 }
 
+#[derive(Debug)]
+struct WatchedPid {
+    assembler: PacketizedElementaryStreamAssembler,
+    clock: PtsUnwrap,
+}
+
 /// Feed-driven PES router over whole 188-byte transport packets.
 ///
 /// Only packet identifiers registered with [`Self::watch`] are assembled.
@@ -716,8 +805,7 @@ impl PacketizedElementaryStreamAssembler {
 /// ad hoc PES router, errors remain distinguishable through [`PesResult`].
 #[derive(Debug)]
 pub struct PesDemux {
-    assemblers: HashMap<u16, PacketizedElementaryStreamAssembler>,
-    clocks: HashMap<u16, PtsUnwrap>,
+    watched: HashMap<u16, WatchedPid>,
     maximum_packet_byte_count: usize,
 }
 
@@ -732,8 +820,7 @@ impl PesDemux {
     #[must_use]
     pub fn with_max(maximum_packet_byte_count: usize) -> Self {
         Self {
-            assemblers: HashMap::new(),
-            clocks: HashMap::new(),
+            watched: HashMap::new(),
             maximum_packet_byte_count,
         }
     }
@@ -744,26 +831,30 @@ impl PesDemux {
     /// resetting its in-progress PES or its unwrapped clock.
     pub fn watch(&mut self, packet_identifier: u16) {
         let maximum = self.maximum_packet_byte_count;
-        self.assemblers.entry(packet_identifier).or_insert_with(|| {
-            PacketizedElementaryStreamAssembler::with_max(packet_identifier, maximum)
-        });
-        self.clocks.entry(packet_identifier).or_default();
+        self.watched
+            .entry(packet_identifier)
+            .or_insert_with(|| WatchedPid {
+                assembler: PacketizedElementaryStreamAssembler::with_max(
+                    packet_identifier,
+                    maximum,
+                ),
+                clock: PtsUnwrap::default(),
+            });
     }
 
     /// Whether `packet_identifier` is currently being assembled.
     #[must_use]
     pub fn watching(&self, packet_identifier: u16) -> bool {
-        self.assemblers.contains_key(&packet_identifier)
+        self.watched.contains_key(&packet_identifier)
     }
 
     /// Continuity gaps observed by one watched PID, or zero when it is not
     /// watched.
     #[must_use]
     pub fn continuity_drop_count(&self, packet_identifier: u16) -> u64 {
-        self.assemblers.get(&packet_identifier).map_or(
-            0,
-            PacketizedElementaryStreamAssembler::continuity_drop_count,
-        )
+        self.watched
+            .get(&packet_identifier)
+            .map_or(0, |entry| entry.assembler.continuity_drop_count())
     }
 
     /// Feeds one raw 188-byte packet without allocating a payload vector.
@@ -772,6 +863,7 @@ impl PesDemux {
     ///
     /// Propagates any [`PacketizedElementaryStreamError`] reported by the
     /// watched PID's assembler.
+    #[optimize(speed)]
     pub fn push(&mut self, packet: &[u8; 188]) -> PesResult<Vec<PacketizedElementaryStream>> {
         let Some(packet) = transport_stream_packet_view(packet) else {
             return Ok(Vec::new());
@@ -785,6 +877,7 @@ impl PesDemux {
     ///
     /// Propagates any [`PacketizedElementaryStreamError`] reported by the
     /// watched PID's assembler.
+    #[optimize(speed)]
     pub fn push_parsed(
         &mut self,
         packet: &TransportStreamPacket,
@@ -792,18 +885,18 @@ impl PesDemux {
         self.route(TransportStreamPacketView::from(packet))
     }
 
+    #[optimize(speed)]
     fn route(
         &mut self,
         packet: TransportStreamPacketView<'_>,
     ) -> PesResult<Vec<PacketizedElementaryStream>> {
-        let Some(assembler) = self.assemblers.get_mut(&packet.packet_identifier) else {
+        let Some(entry) = self.watched.get_mut(&packet.packet_identifier) else {
             return Ok(Vec::new());
         };
-        let mut completed = assembler.append_view(packet)?;
-        let clock = self.clocks.entry(packet.packet_identifier).or_default();
+        let mut completed = entry.assembler.append_view(packet)?;
         for stream in &mut completed {
             if let Some(raw) = stream.presentation_timestamp_90khz {
-                stream.presentation_timestamp_90khz = Some(clock.unwrap_ticks(raw));
+                stream.presentation_timestamp_90khz = Some(entry.clock.unwrap_ticks(raw));
             }
         }
         Ok(completed)
@@ -817,6 +910,7 @@ impl Default for PesDemux {
 }
 
 /// Decodes a 33-bit 90 kHz timestamp from its five marker-interleaved bytes.
+#[inline]
 fn parse_timestamp(bytes: &[u8], expected_prefix: u8) -> PesResult<u64> {
     if bytes.len() != TIMESTAMP_BYTE_COUNT
         || bytes[0] >> 4 != expected_prefix
@@ -824,6 +918,7 @@ fn parse_timestamp(bytes: &[u8], expected_prefix: u8) -> PesResult<u64> {
         || bytes[2] & 0x01 != 1
         || bytes[4] & 0x01 != 1
     {
+        std::hint::cold_path();
         return Err(PacketizedElementaryStreamError::InvalidTimestamp);
     }
 
@@ -1371,5 +1466,72 @@ mod tests {
         };
         assert_eq!(maximum, DECLARED_LENGTH_MAX_PES);
         assert!(actual > maximum);
+    }
+
+    #[test]
+    fn append_view_with_delivers_multiple_packets_and_stays_atomic_on_error() {
+        let first_payload = [0x77; 170];
+        let mut unbounded = pes_packet(0xE0, Some(90_000), None, &first_payload);
+        unbounded[4] = 0;
+        unbounded[5] = 0;
+        let first_ts = transport_packets(0x0100, &unbounded, 0);
+
+        let mut assembler = PacketizedElementaryStreamAssembler::new(0x0100);
+        let mut delivered = Vec::new();
+        for packet in &first_ts {
+            assembler
+                .append_view_with(TransportStreamPacketView::from(packet), |pes| {
+                    delivered.push(pes);
+                })
+                .unwrap();
+        }
+        assert_eq!(delivered, Vec::new());
+
+        let other_pid = transport_packets(0x0200, &pes_packet(0xE0, None, None, &[1, 2]), 0);
+        assembler
+            .append_view_with(TransportStreamPacketView::from(&other_pid[0]), |pes| {
+                delivered.push(pes);
+            })
+            .unwrap();
+        assert_eq!(delivered, Vec::new());
+
+        let mut bad_next = pes_packet(0xE0, Some(91_000), None, &[0x99; 4]);
+        bad_next[2] = 0x02;
+        let bad_cc = u8::try_from(first_ts.len() & 0x0F).unwrap();
+        let bad_ts = transport_packets(0x0100, &bad_next, bad_cc);
+        let err = assembler
+            .append_view_with(TransportStreamPacketView::from(&bad_ts[0]), |pes| {
+                delivered.push(pes);
+            })
+            .unwrap_err();
+        assert_eq!(err, PacketizedElementaryStreamError::InvalidStartCodePrefix);
+        assert_eq!(
+            delivered,
+            Vec::new(),
+            "error on new PUSI must not emit prior unbounded PES"
+        );
+
+        let unbounded_ts = transport_packets(0x0100, &unbounded, 0);
+        for packet in &unbounded_ts {
+            assembler
+                .append_view_with(TransportStreamPacketView::from(packet), |pes| {
+                    delivered.push(pes);
+                })
+                .unwrap();
+        }
+        let closing = pes_packet(0xE0, Some(93_000), None, &[0x22; 8]);
+        let closing_cc = u8::try_from(unbounded_ts.len() & 0x0F).unwrap();
+        let closing_ts = transport_packets(0x0100, &closing, closing_cc);
+        assembler
+            .append_view_with(TransportStreamPacketView::from(&closing_ts[0]), |pes| {
+                delivered.push(pes);
+            })
+            .unwrap();
+
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0].presentation_timestamp_90khz, Some(90_000));
+        assert_eq!(delivered[0].elementary_bytes, first_payload);
+        assert_eq!(delivered[1].presentation_timestamp_90khz, Some(93_000));
+        assert_eq!(delivered[1].elementary_bytes, [0x22; 8]);
     }
 }
